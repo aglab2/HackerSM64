@@ -5,6 +5,7 @@
 /extract_data_for_mio
 /filesizer
 /lz4tpack
+/lz4bpack
 /mio0
 /n64cksum
 /n64sym

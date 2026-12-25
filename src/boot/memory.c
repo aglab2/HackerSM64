@@ -20,6 +20,9 @@
 #ifdef LZ4T
 #include "lz4t.h"
 #endif
+#ifdef LZ4B
+#include "lz4b.h"
+#endif
 #ifdef UNF
 #include "usb/usb.h"
 #include "usb/debug.h"
@@ -372,7 +375,7 @@ void *load_to_fixed_pool_addr(u8 *destAddr, u8 *srcStart, u8 *srcEnd) {
     return dest;
 }
 
-#if defined(LZ4T) || defined(GZIP)
+#if defined(LZ4T) || defined(LZ4B) || defined(GZIP)
 #define DMA_ASYNC_HEADER_SIZE 16
 #else
 #define DMA_ASYNC_HEADER_SIZE 0
@@ -424,6 +427,8 @@ void *load_segment_decompress(s32 segment, u8 *srcStart, u8 *srcEnd) {
             decompress(compressed, dest);
 #elif LZ4T
             lz4t_unpack(compressed, dest, &asyncCtx);
+#elif LZ4B
+            lz4b_unpack(compressed, dest, &asyncCtx);
 #endif
             osSyncPrintf("end decompress\n");
             set_segment_base_addr(segment, dest);

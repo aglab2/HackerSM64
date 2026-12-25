@@ -7,7 +7,7 @@ CC           := gcc
 CXX          := g++
 CFLAGS       := -I. -O2 -s
 LDFLAGS      := -lm
-ALL_PROGRAMS := armips filesizer lz4tpack deflatepack rncpack n64graphics n64sym mio0 slienc n64cksum textconv aifc_decode aiff_extract_codebook vadpcm_enc tabledesign extract_data_for_mio skyconv
+ALL_PROGRAMS := armips filesizer lz4tpack lz4bpack deflatepack rncpack n64graphics n64sym mio0 slienc n64cksum textconv aifc_decode aiff_extract_codebook vadpcm_enc tabledesign extract_data_for_mio skyconv
 LIBAUDIOFILE := audiofile/libaudiofile.a
 
 ifneq ($(shell uname), Darwin)
@@ -35,6 +35,9 @@ filesizer_SOURCES	:= filesizer.c
 
 lz4tpack_SOURCES	:= lz4tpack.c
 lz4tpack_CFLAGS  := -DLZ4T -flto -O3 -fwhole-program
+
+lz4bpack_SOURCES	:= lz4bpack.c
+lz4bpack_CFLAGS  := -O3
 
 deflatepack_SOURCES	:= deflatepack.c libdeflate/deflate_compress.c libdeflate/utils.c
 deflatepack_CFLAGS  := -flto -O3 -fwhole-program

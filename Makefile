@@ -298,8 +298,8 @@ BUILD_DIR_BASE := build
 # BUILD_DIR is the location where all build artifacts are placed
 BUILD_DIR      := $(BUILD_DIR_BASE)/$(VERSION)_$(CONSOLE)
 
-COMPRESS ?= lz4t
-$(eval $(call validate-option,COMPRESS,mio0 yay0 lz4t gzip rnc1 rnc2 uncomp))
+COMPRESS ?= lz4b
+$(eval $(call validate-option,COMPRESS,mio0 yay0 lz4t lz4b gzip rnc1 rnc2 uncomp))
 ifeq ($(COMPRESS),gzip)
   DEFINES += GZIP=1
 else ifeq ($(COMPRESS),rnc1)
@@ -312,6 +312,8 @@ else ifeq ($(COMPRESS),mio0)
   DEFINES += MIO0=1
 else ifeq ($(COMPRESS),lz4t)
   DEFINES += LZ4T=1
+else ifeq ($(COMPRESS),lz4b)
+  DEFINES += LZ4B=1
 else ifeq ($(COMPRESS),uncomp)
   DEFINES += UNCOMPRESSED=1
 endif
@@ -532,6 +534,7 @@ RSPASMFLAGS := $(foreach d,$(DEFINES),-definelabel $(subst =, ,$(d)))
 YAY0TOOL              := $(TOOLS_DIR)/slienc
 MIO0TOOL              := $(TOOLS_DIR)/mio0
 LZ4TPACK              := $(TOOLS_DIR)/lz4tpack
+LZ4BPACK              := $(TOOLS_DIR)/lz4bpack
 DEFLATEPACK           := $(TOOLS_DIR)/deflatepack
 RNCPACK               := $(TOOLS_DIR)/rncpack
 FILESIZER             := $(TOOLS_DIR)/filesizer
@@ -783,6 +786,8 @@ else ifeq ($(COMPRESS),mio0)
 include compression/mio0rules.mk
 else ifeq ($(COMPRESS),lz4t)
 include compression/lz4trules.mk
+else ifeq ($(COMPRESS),lz4b)
+include compression/lz4brules.mk
 else ifeq ($(COMPRESS),uncomp)
 include compression/uncomprules.mk
 endif
