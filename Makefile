@@ -316,6 +316,18 @@ else ifeq ($(COMPRESS),uncomp)
   DEFINES += UNCOMPRESSED=1
 endif
 
+# LZ4T_BENCH - whether to build the LZ4T decompression benchmark ROM instead of the game
+#   1 - boots into the benchmark (built into a separate directory)
+#   0 - normal game
+LZ4T_BENCH ?= 0
+$(eval $(call validate-option,LZ4T_BENCH,0 1))
+ifeq ($(LZ4T_BENCH),1)
+  ifneq ($(COMPRESS),lz4t)
+    $(error LZ4T_BENCH=1 requires COMPRESS=lz4t)
+  endif
+  DEFINES += LZ4T_BENCH=1
+endif
+
 # Whether to hide commands or not
 VERBOSE ?= 0
 ifeq ($(VERBOSE),0)
@@ -379,6 +391,10 @@ endif
 BUILD_DIR_BASE := build
 # BUILD_DIR is the location where all build artifacts are placed
 BUILD_DIR      := $(BUILD_DIR_BASE)/$(VERSION)_$(CONSOLE)
+ifeq ($(LZ4T_BENCH),1)
+  # Keep benchmark objects away from the normal build, defines are different
+  BUILD_DIR    := $(BUILD_DIR)_lz4t_bench
+endif
 ROM            := $(BUILD_DIR)/$(TARGET_STRING).z64
 ELF            := $(BUILD_DIR)/$(TARGET_STRING).elf
 LD_SCRIPT      := sm64.ld

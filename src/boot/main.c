@@ -14,6 +14,9 @@
 #include "game/sound_init.h"
 #include "buffers/buffers.h"
 #include "segments.h"
+#ifdef LZ4T_BENCH
+#include "lz4t_bench.h"
+#endif
 #include "game/main.h"
 #include "game/rumble_init.h"
 #include "game/version.h"
@@ -390,6 +393,9 @@ void thread3_main(UNUSED void *arg) {
     } else {
         gBorderHeight = BORDER_HEIGHT_CONSOLE;
     }
+#ifdef LZ4T_BENCH
+    lz4t_bench_start();
+#endif
 #ifdef DEBUG_ASSERTIONS
     gIdleThreadStack[0] = 0;
     gIdleThreadStack[THREAD1_STACK - 1] = 0;
