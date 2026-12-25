@@ -2,6 +2,9 @@
 
 #include "types.h"
 
+// Decompressors can read this many bytes after the checked address, lz4t_fast.s needs it to cover a pack of tokens
+#define DMA_ASYNC_MARGIN 96
+
 struct DMAAsyncCtx {
     u8* srcStart;
     u8* dest;

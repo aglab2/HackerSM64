@@ -124,8 +124,8 @@ static u32 reference_u32(const u8 *in) {
 // Returns the amount of bytes written
 static u32 reference_unpack(const u8 *in, u8 *dst) {
     const u8 *dstStart = dst;
-    s32 isShortOffset = in[8];
-    s32 matchMin = in[9];
+    s32 offsetShift = in[8];
+    s32 farMatchMin = in[9];
     u32 nibbles = reference_u32(&in[12]);
     in += 16;
 
@@ -155,20 +155,18 @@ static u32 reference_unpack(const u8 *in, u8 *dst) {
             len = nibbles >> 28;
         }
 
-        u32 offset = (in[0] << 8) | in[1];
-        in += 2;
-        if (isShortOffset) {
-            nibbles = (nibbles & 0x0FFFFFFF) | ((offset >> 12) << 28);
-            offset &= 0xFFF;
-        } else {
-            nibbles <<= 4;
-        }
-
+        nibbles <<= 4;
         s32 isExtended = (len == matchLim);
-        len += matchMin;
+        u32 offset = *in++;
+        if (offset & 0x80) {
+            offset = ((offset & 0x7F) << 8) | *in++;
+            len += farMatchMin;
+        } else {
+            len += 1;
+        }
         if (isExtended) len += reference_length(&in);
 
-        const u8 *src = dst - offset - 1;
+        const u8 *src = dst - ((offset + 1) << offsetShift);
         while (len-- > 0) *dst++ = *src++;
     }
 

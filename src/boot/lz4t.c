@@ -37,9 +37,8 @@ static inline void lz4t_dma_check(const uint8_t* check, const uint8_t** _dmaLimi
 
 OPTIMIZE_OS void lz4t_unpack_slow(const uint8_t* restrict inbuf, uint8_t* restrict dst, struct DMAAsyncCtx* ctx)
 {
-    uint32_t shortOffsetMask = *(uint8_t*) (inbuf + 8);
-    shortOffsetMask <<= 28;
-    int matchMin = *(int8_t*) (inbuf + 9);
+    int offsetShift = *(int8_t*) (inbuf + 8);
+    int farMatchMin = *(int8_t*) (inbuf + 9);
     int32_t nibbles = *(int32_t*) (inbuf + 12);
     const uint8_t* dmaLimit = inbuf;
     inbuf += 16;
@@ -131,45 +130,34 @@ OPTIMIZE_OS void lz4t_unpack_slow(const uint8_t* restrict inbuf, uint8_t* restri
             len = (((uint32_t) nibbles) >> 28);
         }
 
-        // pull in offset and potentially the first size
-        uint32_t matchCombo = GET_UNALIGNED4(inbuf);
-        inbuf += 2;
-        // It is 16 bit valid offset that fits in 'int', no need to do casts
-        int matchOffset = matchCombo >> 16;
+        nibbles <<= 4;
 
-        if (shortOffsetMask)
-        {
-            matchOffset &= 0xfff;
-            nibbles &= ~0xf0000000;
-            nibbles |= (matchCombo & shortOffsetMask);
-        }
-        else
-        {
-            nibbles <<= 4;
-        }
-        matchOffset += 1;
-
+        // Near offsets are 1 byte, far offsets are 2 bytes and have the highest bit set
+        int matchOffset = *(int8_t*) (inbuf);
+        inbuf++;
         // If it is 'regular' match, len='7 & (nibbles >> 28)', otherwise extended match '(nibbles >> 28)'
-        // We need to start preparing the value for 'matchLen' which is 'matchLim + 3 + exSize'
-        int matchLen = matchMin + len;
+        // We need to start preparing the value for 'matchLen' which is 'minimum length + len + exSize'
+        int matchLen = 1 + len;
+        if (matchOffset < 0)
+        {
+            matchOffset = ((matchOffset & 0x7f) << 8) | *inbuf;
+            inbuf++;
+            matchLen = farMatchMin + len;
+        }
+        matchOffset = (matchOffset + 1) << offsetShift;
+
         if (matchLim == len)
         {
             // we want extended matchLen so pull it from data
-            // conveniently we have the first 'next' already
-            // but I want a sign extended matchCombo 2nd byte so I am doing some ugly stuff
-            int8_t next = ((((int) (matchCombo)) << 16) >> 24);
-            int exLen = next & 0x7f;
-            int shift = 7;
-            inbuf++;
-            while (next < 0)
+            int8_t next;
+            int shift = 0;
+            do
             {
                 next = *(int8_t*) (inbuf);
                 inbuf++;
-                exLen |= (next & 0x7f) << shift;
+                matchLen += (next & 0x7f) << shift;
                 shift += 7;
-            }
-
-            matchLen += exLen;
+            } while (next < 0);
         }
 
         const uint8_t* copySrc = dst - matchOffset;

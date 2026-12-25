@@ -31,8 +31,7 @@ void* dma_async_ctx_read(struct DMAAsyncCtx* ctx) {
     }
     osPiStartDma(&gDmaIoMesg, OS_MESG_PRI_NORMAL, OS_READ, (uintptr_t) ctx->srcStart, ctx->dest, copySize, &gDmaMesgQueue);
 
-    const u32 margin = 16;
-    void* ret = ctx->dest - margin;
+    void* ret = ctx->dest - DMA_ASYNC_MARGIN;
     ctx->dest += copySize;
     ctx->srcStart += copySize;
     ctx->size -= copySize;

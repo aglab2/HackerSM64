@@ -16,10 +16,10 @@
 #define inbuf       $s0
 #define nibbles     $s1
 #define outbuf      $s2
-#define match_combo_mask $s3
+#define offset_shift $s3
 #define len         $s4
 #define next_line   $s5     /* first output line that is not in cache yet, minus 7 */
-#define match_min   $s6
+#define far_min     $s6     /* minimum length of far matches, minus 1 */
 #define v0_st       $s7
 #define last_line   $s8     /* end of the last line that can be created, minus 7 */
 
@@ -28,9 +28,9 @@
 #define shift       $t9
 #define match_len   $t7
 #define match_off   $t6
-#define match_combo $t5
-#define off_nibble  $t4
 #define match_lim   $t3
+
+#define NEAR_MIN    1       /* minimum length of near matches, minus 1 */
 
 #define DMA_CTX     0x10
 
@@ -59,9 +59,8 @@ lz4t_unpack_fast:
 
     lw nibbles, 12($a0)
     lw $t0, 4($a0)                              # decompressed size
-    lbu match_combo_mask, 8($a0)
-    lbu match_min, 9($a0)
-    sll match_combo_mask, 28
+    lbu offset_shift, 8($a0)
+    lbu far_min, 9($a0)
     move outbuf, $a1
 
     li $t1, -16
@@ -75,26 +74,29 @@ lz4t_unpack_fast:
     move dma_ptr, $a0
     addiu inbuf, $a0, 16
 
-.Lloop:
-    subu $t0, inbuf, dma_ptr                    # check if we need to wait for dma
-    bgezal $t0, .Ldma_wait                      # if inbuf >= dma_ptr, wait for dma
+    bgezal $zero, .Ldma_wait                    # wait for the first block
+     nop
+    b .Lprocess_nibbles
      srl len, nibbles, 28
 
-    bnez nibbles, .Lprocess_nibbles
-     li match_lim, 7
-
+# DMA limit is only checked when a pack of tokens is loaded and after large literals. 8 tokens can not take more
+# than 64 bytes without large literals, DMA_ASYNC_MARGIN covers that and everything that is read ahead.
 .Lload_nibbles:
+    subu $t0, inbuf, dma_ptr                    # check if we need to wait for dma
+    bgezal $t0, .Ldma_wait                      # if inbuf >= dma_ptr, wait for dma
+     nop
     lwl nibbles, 0(inbuf)
     lwr nibbles, 3(inbuf)
     addiu inbuf, 4
     beqz nibbles, .Lend
      srl len, nibbles, 28
 
-.Lprocess_nibbles:
+.Lprocess_nibbles:                              # nibbles != 0, len = nibbles >> 28
     bgez nibbles, .Lmatches
-     andi len, 7                                # no effect on matches, highest bit is 0
+     li match_lim, 7
 
 .Lliterals:
+    andi len, 7
     beqz len, .Llarge_literals
      subu $t2, outbuf, next_line
 
@@ -106,83 +108,92 @@ lz4t_unpack_fast:
     sdl $t0, 0(outbuf)
     sdr $t0, 7(outbuf)
     sll nibbles, 4
-    beq len, match_lim, .Lloop
+    beq len, match_lim, .Lnext
      addu outbuf, len
 
 .Lmatches_ex:
-    subu $t0, inbuf, dma_ptr                    # check if we need to wait for dma
-    bgezal $t0, .Ldma_wait                      # if inbuf >= dma_ptr, wait for dma
+    beqz nibbles, .Lload_nibbles_ex
      srl len, nibbles, 28
-
-    bnez nibbles, .Lmatches
-     li match_lim, 15
-
-.Lload_nibbles2:
-    lwl nibbles, 0(inbuf)
-    lwr nibbles, 3(inbuf)
-    addiu inbuf, 4
-    beqz nibbles, .Lend
-     srl len, nibbles, 28
+.Lprocess_nibbles_ex:
+    li match_lim, 15
 
 .Lmatches:
-    lwl match_combo, 0(inbuf)
-    lwr match_combo, 3(inbuf)
-    addiu inbuf, 2
-    srl match_off, match_combo, 16
-
-    beqz match_combo_mask, .Lfull_offset
-     sll nibbles, 4
-    srl nibbles, 4
-    and off_nibble, match_combo, match_combo_mask
-    or nibbles, off_nibble
-    andi match_off, 0xfff
-.Lfull_offset:
-
+    lb match_off, 0(inbuf)
+    addiu inbuf, 1
+    sll nibbles, 4
+    bltz match_off, .Lfar_offset                # near offsets are 1 byte, far offsets are 2 bytes
+     addiu match_len, len, NEAR_MIN
+.Lhave_offset:
+    addiu match_off, 1
     bne len, match_lim, .Lmatch
-     addu match_len, len, match_min
+     sllv match_off, match_off, offset_shift
 
-    # len is sign extended match_combo[8:15]
-    sll match_combo, 16
-    sra len, match_combo, 24
+    lb len, 0(inbuf)
     addiu inbuf, 1
     bltzal len, .Lread_large_amount
      andi len, 0x7f
 
     addu match_len, len
 
-.Lmatch:                                        # match_off is 'offset - 1'
-    sltiu $t0, match_off, 7
-    bnez $t0, .Lmatch_near                      # 8-byte copy is always fine for offsets >= 8
-     subu v0_st, outbuf, match_off              # calculate start of match, plus 1
+.Lmatch:
+    sltiu $t0, match_off, 8
+    bnez $t0, .Lmatch_overlap                   # 8-byte copy is always fine for offsets >= 8
+     subu v0_st, outbuf, match_off              # calculate start of match
 
 .Lmatch8_loop:                                  # 8-byte copy loop
     subu $t2, outbuf, next_line
     bgezal $t2, .Lcreate_line
-     ldl $t0, -1(v0_st)                         # load 8 bytes
-    ldr $t0, 6(v0_st)
+     ldl $t0, 0(v0_st)                          # load 8 bytes
+    ldr $t0, 7(v0_st)
     addiu v0_st, 8
     sdl $t0, 0(outbuf)                          # store 8 bytes
     sdr $t0, 7(outbuf)
     addiu match_len, -8
     bgtz match_len, .Lmatch8_loop               # check we went past match_len
      addiu outbuf, 8
-    b .Lloop                                    # jump to main loop
-     addu outbuf, match_len                     # adjust pointer remove extra bytes
+    addu outbuf, match_len                      # adjust pointer remove extra bytes
 
-.Lmatch_near:                                   # offset is 1-7
+.Lnext:
+    bnez nibbles, .Lprocess_nibbles
+     srl len, nibbles, 28
+    b .Lload_nibbles
+     nop
+
+.Lload_nibbles_ex:
+    subu $t0, inbuf, dma_ptr
+    bgezal $t0, .Ldma_wait
+     nop
+    lwl nibbles, 0(inbuf)
+    lwr nibbles, 3(inbuf)
+    addiu inbuf, 4
+    bnez nibbles, .Lprocess_nibbles_ex
+     srl len, nibbles, 28
+    b .Lend
+     nop
+
+.Lfar_offset:
+    lbu $t0, 0(inbuf)
+    addiu inbuf, 1
+    andi match_off, 0x7f
+    sll match_off, 8
+    or match_off, $t0
+    b .Lhave_offset
+     addu match_len, len, far_min
+
+.Lmatch_overlap:                                # offset is 1-7
     slt $t0, match_off, match_len
     beqz $t0, .Lmatch8_loop                     # match does not overlap with itself
-     li $t2, 1
-    beqz match_off, .Lfill_offset1
-     lbu $t0, -1(v0_st)
+     li $t2, 2
     beq match_off, $t2, .Lfill_offset2
-     lbu $t1, 0(v0_st)
-    li $t2, 3
+     lbu $t0, 0(v0_st)
+    li $t2, 4
     beq match_off, $t2, .Lfill_offset4
-     lwl $t0, -1(v0_st)
+     li $t2, 1
+    beq match_off, $t2, .Lfill_offset1
+     nop
 
 .Lmatch1_loop:                                  # 1-byte copy loop, offsets 3, 5, 6, 7
-    lbu $t0, -1(v0_st)                          # load 1 byte
+    lbu $t0, 0(v0_st)                           # load 1 byte
     addiu v0_st, 1
     sb $t0, 0(outbuf)                           # store 1 byte
     addiu match_len, -1
@@ -194,9 +205,9 @@ lz4t_unpack_fast:
     and $t0, $t1
     addiu $t0, -7
     subu $t1, $t0, next_line
-    blez $t1, .Lloop
+    blez $t1, .Lnext
      nop
-    b .Lloop
+    b .Lnext
      move next_line, $t0
 
 .Lfill_offset1:                                 # repeat the pattern to all 8 bytes of $t0
@@ -204,6 +215,7 @@ lz4t_unpack_fast:
     b .Lfill_pattern2
      or $t0, $t1
 .Lfill_offset2:
+    lbu $t1, 1(v0_st)
     sll $t0, 8
     or $t0, $t1
 .Lfill_pattern2:
@@ -211,7 +223,8 @@ lz4t_unpack_fast:
     b .Lfill_pattern4
      or $t0, $t1
 .Lfill_offset4:
-    lwr $t0, 2(v0_st)
+    lwl $t0, 0(v0_st)
+    lwr $t0, 3(v0_st)
 .Lfill_pattern4:
     dsll32 $t1, $t0, 0
     dsrl32 $t0, $t1, 0
@@ -224,7 +237,7 @@ lz4t_unpack_fast:
     sdr $t0, 7(outbuf)
     bgtz match_len, .Lfill_loop
      addiu outbuf, 8
-    b .Lloop
+    b .Lnext
      addu outbuf, match_len
 
 .Llarge_literals:
@@ -251,8 +264,11 @@ lz4t_unpack_fast:
      addiu outbuf, 8
     addu outbuf, len                            # adjust outbuf to roll back extra copied bytes
 
-    b .Lmatches_ex
+    subu $t0, inbuf, dma_ptr                    # the rest of the tokens in this pack were not checked
+    bgezal $t0, .Ldma_wait
      sll nibbles, 4
+    b .Lmatches_ex
+     nop
 
 .Lend:
     lw $ra, 0x14($sp)
