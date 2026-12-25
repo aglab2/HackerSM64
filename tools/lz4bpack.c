@@ -108,61 +108,139 @@ static int varint_size(int value) {
 
 // MARK: Match finder
 
-// Finds the longest match for each position with offsets that are up to 'reach' and are multiples of 'align'
-static struct Match *find_matches(const struct Buffer *src, int reach, int align, int minLength) {
+enum Reach {
+    REACH_NEAR,
+    REACH_CACHED,
+    REACH_FAR,
+    REACH_COUNT,
+};
+
+// Positions with the same hash of the first 'bytes' bytes, from the last to the first
+struct Chain {
+    int bytes;
+    int enough; // longer matches are found by the previous chain, so search can be stopped after this length
+    int *heads;
+    int *prevs;
+};
+
+static uint32_t hash_bytes(const uint8_t *data, int bytes, int alignment) {
+    // Aligned matches always have the same low bits of the position
+    uint64_t hash = alignment;
+    for (int i = 0; i < bytes; i++) hash = (hash + data[i] + 1) * 0x9E3779B97F4A7C15ull;
+    return hash >> (64 - HASH_BITS);
+}
+
+static int match_length(const uint8_t *a, const uint8_t *b, int limit) {
+    int length = 0;
+    while (length + 8 <= limit && !memcmp(a + length, b + length, 8)) length += 8;
+    while (length < limit && a[length] == b[length]) length++;
+    return length;
+}
+
+// Finds the longest and then the closest match for each position with offsets that are multiples of 'align'.
+// Chains go from the longest to the shortest prefix. Only reaches without a match look at the next chain,
+// which is much longer
+static struct Matches find_matches(const struct Buffer *src, int offsetShift) {
     const uint8_t *data = src->data;
     int size = src->size;
-    struct Match *matches = allocate((size + 1) * sizeof(*matches));
-    int *heads = allocate((1 << HASH_BITS) * sizeof(*heads));
-    int *prevs = allocate((size + 1) * sizeof(*prevs));
-    memset(heads, -1, (1 << HASH_BITS) * sizeof(*heads));
+    int align = 1 << offsetShift;
+    int farReach = FAR_REACH << offsetShift;
+    // Sorted, every reach includes all matches of the previous one
+    const int reaches[REACH_COUNT] = {
+        [REACH_NEAR] = NEAR_REACH << offsetShift,
+        [REACH_CACHED] = farReach < CACHED_REACH ? farReach : CACHED_REACH,
+        [REACH_FAR] = farReach,
+    };
 
-    struct Match best = { 0, 0 };
-    for (int i = 0; i + minLength <= size; i++) {
-        uint32_t key = (data[i] << 8) | data[i + 1];
-        if (minLength > 2) key = (key << 8) | data[i + 2];
-        // Aligned matches always have the same low bits of the position
-        uint32_t hash = ((key * 8 + (i & (align - 1))) * 2654435761u) >> (32 - HASH_BITS);
+    struct Match *matches[REACH_COUNT];
+    for (int i = 0; i < REACH_COUNT; i++) matches[i] = allocate((size + 1) * sizeof(**matches));
 
-        // Continue the long match from the previous position, otherwise search takes forever on repeating data
-        if (best.length > NICE_LENGTH) {
-            best.length--;
-        } else {
-            best.length = 0;
-            for (int pos = heads[hash]; pos >= 0 && i - pos <= reach; pos = prevs[pos]) {
-                if ((i - pos) & (align - 1)) continue;
-                if (i + best.length >= size) break;
-                if (data[pos + best.length] != data[i + best.length]) continue;
+    struct Chain chains[] = {
+        { .bytes = 32, .enough = NICE_LENGTH + 1 },
+        { .bytes = 8, .enough = 31 },
+        { .bytes = 4, .enough = 7 },
+        { .bytes = 3, .enough = 3 },
+    };
+    const int chainCount = sizeof(chains) / sizeof(*chains);
+    for (int i = 0; i < chainCount; i++) {
+        chains[i].heads = allocate((1 << HASH_BITS) * sizeof(int));
+        chains[i].prevs = allocate((size + 1) * sizeof(int));
+        memset(chains[i].heads, -1, (1 << HASH_BITS) * sizeof(int));
+    }
+    // Last position + 1 for each pair of bytes and alignment, only near matches can be that short
+    int *pairs = allocate((0x10000 << offsetShift) * sizeof(*pairs));
 
-                int length = 0;
-                while (i + length < size && data[pos + length] == data[i + length]) length++;
-                if (length > best.length) {
-                    best.length = length;
-                    best.offset = i - pos;
-                    if (length > NICE_LENGTH) break;
-                }
+    struct Match best[REACH_COUNT] = { { 0, 0 } };
+    for (int i = 0; i + 2 <= size; i++) {
+        int limit = size - i;
+        int alignment = i & (align - 1);
+
+        // Continue long matches from the previous position, otherwise search takes forever on repeating data
+        enum Reach pending[REACH_COUNT];
+        int pendingCount = 0;
+        for (int reach = 0; reach < REACH_COUNT; reach++) {
+            if (best[reach].length > NICE_LENGTH) {
+                best[reach].length--;
+            } else {
+                best[reach].length = 0;
+                pending[pendingCount++] = reach;
             }
         }
 
-        if (best.length >= minLength) matches[i] = best;
-        prevs[i] = heads[hash];
-        heads[hash] = i;
+        for (int c = 0; c < chainCount; c++) {
+            struct Chain *chain = &chains[c];
+            if (limit < chain->bytes) continue;
+
+            uint32_t hash = hash_bytes(data + i, chain->bytes, alignment);
+            int pos = chain->heads[hash];
+            chain->prevs[i] = pos;
+            chain->heads[hash] = i;
+
+            struct Match found = { 0, 0 };
+            int missing = 0;
+            int next = 0;
+            for (; next < pendingCount; pos = chain->prevs[pos]) {
+                // Everything in this reach is checked
+                while (next < pendingCount && (pos < 0 || i - pos > reaches[pending[next]])) {
+                    if (found.length) {
+                        best[pending[next]] = found;
+                    } else {
+                        pending[missing++] = pending[next];
+                    }
+                    next++;
+                }
+                if (next == pendingCount) break;
+
+                if ((i - pos) & (align - 1)) continue;
+                if (data[pos + found.length] != data[i + found.length]) continue;
+                int length = match_length(data + pos, data + i, limit);
+                if (length < chain->bytes || length <= found.length) continue;
+                found = (struct Match) { length, i - pos };
+                if (length >= chain->enough || length == limit) {
+                    while (next < pendingCount) best[pending[next++]] = found;
+                    break;
+                }
+            }
+            pendingCount = missing;
+        }
+
+        int *pair = &pairs[((data[i] << 8 | data[i + 1]) << offsetShift) | alignment];
+        if (!best[REACH_NEAR].length && *pair && i - (*pair - 1) <= reaches[REACH_NEAR]) {
+            best[REACH_NEAR] = (struct Match) { 2, i - (*pair - 1) };
+        }
+        *pair = i + 1;
+
+        for (int reach = 0; reach < REACH_COUNT; reach++) {
+            if (best[reach].length) matches[reach][i] = best[reach];
+        }
     }
 
-    free(heads);
-    free(prevs);
-    return matches;
-}
-
-static struct Matches find_all_matches(const struct Buffer *src, int offsetShift, int nearReach, int nearMin,
-                                       int farReach, int farMin) {
-    int align = 1 << offsetShift;
-    int reach = farReach << offsetShift;
-    return (struct Matches) {
-        .near = find_matches(src, nearReach << offsetShift, align, nearMin),
-        .cached = find_matches(src, reach < CACHED_REACH ? reach : CACHED_REACH, align, farMin),
-        .far = find_matches(src, reach, align, farMin),
-    };
+    for (int i = 0; i < chainCount; i++) {
+        free(chains[i].heads);
+        free(chains[i].prevs);
+    }
+    free(pairs);
+    return (struct Matches) { matches[REACH_NEAR], matches[REACH_CACHED], matches[REACH_FAR] };
 }
 
 static void free_matches(struct Matches *matches) {
@@ -557,7 +635,7 @@ static struct Buffer compress(const struct Buffer *src) {
     struct Candidate best = { .price = INT_MAX };
 
     for (int offsetShift = 0; offsetShift <= 3; offsetShift++) {
-        struct Matches matches = find_all_matches(src, offsetShift, NEAR_REACH, 2, FAR_REACH, 3);
+        struct Matches matches = find_matches(src, offsetShift);
         struct Position *positions = parse(src, &matches);
         int anyPrice = positions[src->size].paths[STATE_ANY][0].price;
         int literalsPrice = positions[src->size].paths[STATE_LITERALS][0].price;
