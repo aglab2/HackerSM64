@@ -48,19 +48,20 @@
 
 // Price is in 1/16 of a bit. Time to unpack is a part of the price too: CYCLE_PRICE is how much data is worth
 // spending to save 1 CPU cycle, 0 gives the smallest output.
-// On all segments of the vanilla game going from 2 to 3 makes data 1.5% larger and loads 1.5% faster.
-// Cycles are fitted from the timings of asm decompressors on console, see 'match_cycles'
+// Measured on console with all segments of the vanilla game: going from 2 to 3 makes data 0.7% larger and loads
+// 1.1% faster, from 3 to 4 is 0.6% larger and 0.4% faster, and loads get slower again after that.
+// Cycles are counted from the code in lz4b_fast.s and have to be updated with it, see 'match_cycles'
 #define PRICE_BITS(bits) ((bits) * 16)
-#define CYCLE_PRICE 2
+#define CYCLE_PRICE 3
 #define PRICE_CYCLES(cycles) ((cycles) * CYCLE_PRICE)
-#define CYCLES_LITERALS 16       // with 8 byte copy, the token itself is a part of the match
-#define CYCLES_LONG_LITERALS 30  // literals with varint...
-#define CYCLES_LITERAL 3         // ...and each byte of them
-#define CYCLES_MATCH 10
-#define CYCLES_COPY 22           // each 8 bytes
-#define CYCLES_COPY_BYTE 18      // offsets 3, 5, 6 and 7 are copied by byte if the match overlaps itself
-#define CYCLES_CACHE_MISS 57     // each 16 byte line that is not in data cache
-#define CYCLES_VARINT 12
+#define CYCLES_LONG_LITERALS 21     // literals with varint...
+#define CYCLES_LITERALS_COPY 10     // ...and each 8 bytes of them
+#define CYCLES_LONG_COPY 9          // each 8 bytes if match is longer than 8
+#define CYCLES_FILL 22              // offsets 1, 2 and 4 if the match overlaps itself...
+#define CYCLES_FILL_COPY 7          // ...and each 8 bytes of them
+#define CYCLES_COPY_BYTE 9          // other small offsets are copied by byte if the match overlaps itself
+#define CYCLES_CACHE_MISS 57        // each 16 byte line that is not in data cache
+#define CYCLES_VARINT 7
 #define PRICE_MAX (INT_MAX / 2)
 
 struct Buffer {
@@ -168,18 +169,7 @@ static void free_matches(struct Matches *matches) {
 // MARK: Optimal parser
 
 static int long_literals_price(int length) {
-    return PRICE_CYCLES(CYCLES_LONG_LITERALS + CYCLES_LITERAL * length);
-}
-
-static int match_cycles(int offset, int length) {
-    int cycles = CYCLES_MATCH;
-    if (offset < length && offset < 8 && offset != 1 && offset != 2 && offset != 4) {
-        cycles += CYCLES_COPY_BYTE * length;
-    } else {
-        cycles += CYCLES_COPY * ((length + 7) / 8);
-    }
-    if (offset > CACHED_REACH) cycles += CYCLES_CACHE_MISS * (1 + length / 16);
-    return cycles;
+    return PRICE_CYCLES(CYCLES_LONG_LITERALS + CYCLES_LITERALS_COPY * length / 8);
 }
 
 enum MatchKind {
@@ -198,13 +188,28 @@ enum State {
 struct MatchType {
     int token;
     int min;
-    int limit; // code that is followed by varint
+    int limit;  // code that is followed by varint
+    int cycles; // whole token with the match up to 8 bytes, literals up to 7 bytes are included
 };
 
 static const struct MatchType matchTypes[STATE_COUNT][MATCH_COUNT] = {
-    [STATE_ANY] = { [MATCH_NEAR] = { 0xC0, 2, 31 }, [MATCH_REPEAT] = { 0xF0, 2, 15 }, [MATCH_FAR] = { 0xE0, 3, 15 } },
-    [STATE_LITERALS] = { [MATCH_NEAR] = { 0x00, 2, 7 }, [MATCH_REPEAT] = { 0x40, 1, 7 }, [MATCH_FAR] = { 0x80, 3, 7 } },
+    [STATE_ANY] = { [MATCH_NEAR] = { 0xC0, 2, 31, 24 }, [MATCH_REPEAT] = { 0xF0, 2, 15, 28 }, [MATCH_FAR] = { 0xE0, 3, 15, 31 } },
+    [STATE_LITERALS] = { [MATCH_NEAR] = { 0x00, 2, 7, 30 }, [MATCH_REPEAT] = { 0x40, 1, 7, 28 }, [MATCH_FAR] = { 0x80, 3, 7, 37 } },
 };
+
+static int match_cycles(const struct MatchType *type, int offset, int length) {
+    int copies = (length + 7) / 8;
+    int cycles = type->cycles;
+    if (offset < length && offset < 8) {
+        bool isFill = offset == 1 || offset == 2 || offset == 4;
+        cycles += CYCLES_FILL + (isFill ? CYCLES_FILL_COPY * copies : CYCLES_COPY_BYTE * length);
+    } else if (length > 8) {
+        cycles += CYCLES_LONG_COPY * copies;
+    }
+    if (offset > CACHED_REACH) cycles += CYCLES_CACHE_MISS * (1 + length / 16);
+    return cycles;
+}
+
 static const int offsetSizes[MATCH_COUNT] = { [MATCH_NEAR] = 1, [MATCH_REPEAT] = 0, [MATCH_FAR] = 2 };
 
 struct Node {
@@ -245,7 +250,7 @@ static void relax_matches(struct Node (*nodes)[STATE_COUNT], int pos, enum State
     int length = maxLength > NICE_LENGTH ? maxLength : type->min;
     for (; length <= maxLength; length++) {
         int rest = length - type->min - type->limit;
-        next.price = base + PRICE_CYCLES(match_cycles(offset, length));
+        next.price = base + PRICE_CYCLES(match_cycles(type, offset, length));
         if (rest >= 0) next.price += PRICE_BITS(8 * varint_size(rest)) + PRICE_CYCLES(CYCLES_VARINT);
         if (next.price < nodes[pos + length][STATE_ANY].price) nodes[pos + length][STATE_ANY] = next;
     }
@@ -277,7 +282,7 @@ static struct Node (*parse(const struct Buffer *src, const struct Matches *match
 
     for (int i = 0; i <= size; i++) {
         if (longStart >= 0) {
-            longPrice += PRICE_BITS(8) + PRICE_CYCLES(CYCLES_LITERAL);
+            longPrice += PRICE_BITS(8) + PRICE_CYCLES(CYCLES_LITERALS_COPY) / 8;
             int length = i - longStart - LITERALS_EX_MIN;
             if (varint_size(length) != varint_size(length - 1)) longPrice += PRICE_BITS(8);
         }
@@ -298,8 +303,6 @@ static struct Node (*parse(const struct Buffer *src, const struct Matches *match
                 int price = base + PRICE_BITS(8 * length);
                 if (length >= LITERALS_EX_MIN) {
                     price += PRICE_BITS(8) + long_literals_price(length);
-                } else {
-                    price += PRICE_CYCLES(CYCLES_LITERALS);
                 }
                 relax_literals(nodes, i, i + length, price);
             }
