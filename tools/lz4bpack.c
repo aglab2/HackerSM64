@@ -17,9 +17,10 @@
  *   1110MMMM - far match
  *   1111MMMM - repeat match: offset that was used before the last one, they are swapped
  * Then goes:
+ *   offset   - x << offsetShift, 1 byte for near and 2 bytes for far. Far x=0 is the end of the stream,
+ *              it goes after the literals of this token are copied
  *   varint   - 'literals length - 8', only if LLL is 0
  *   literals
- *   offset   - x << offsetShift, 1 byte for near and 2 bytes for far. Far x=0 is the end of the stream
  *   varint   - rest of the match length, only if all bits of M are set
  * Match length is M + 2 for near, M + 3 for far, M + 1 for repeat with literals and M + 2 for repeat without them.
  * Varint is 7 bits per byte starting from the lowest, highest bit is set if there are more bytes.
@@ -82,7 +83,7 @@ _Static_assert(MAX_DEPTH <= UINT8_MAX, "depth is stored in a byte");
 #define PRICE_BITS(bits) ((bits) * 16)
 #define CYCLE_PRICE 3
 #define PRICE_CYCLES(cycles) ((cycles) * CYCLE_PRICE)
-#define CYCLES_LONG_LITERALS 21     // literals with varint...
+#define CYCLES_LONG_LITERALS 17     // literals with varint...
 #define CYCLES_LITERALS_COPY 10     // ...and each 8 bytes of them
 #define CYCLES_LONG_COPY 9          // each 8 bytes if match is longer than 8
 #define CYCLES_FILL 22              // offsets 1, 2 and 4 if the match overlaps itself...
@@ -561,7 +562,7 @@ struct MatchType {
 
 static const struct MatchType matchTypes[STATE_COUNT][MATCH_COUNT] = {
     [STATE_ANY] = { [MATCH_NEAR] = { 0xC0, 2, 31, 24 }, [MATCH_REPEAT] = { 0xF0, 2, 15, 28 }, [MATCH_FAR] = { 0xE0, 3, 15, 31 } },
-    [STATE_LITERALS] = { [MATCH_NEAR] = { 0x00, 2, 7, 30 }, [MATCH_REPEAT] = { 0x40, 1, 7, 28 }, [MATCH_FAR] = { 0x80, 3, 7, 37 } },
+    [STATE_LITERALS] = { [MATCH_NEAR] = { 0x00, 2, 7, 29 }, [MATCH_REPEAT] = { 0x40, 1, 7, 28 }, [MATCH_FAR] = { 0x80, 3, 7, 36 } },
 };
 
 static int match_cycles(const struct MatchType *type, int offset, int length) {
@@ -1004,15 +1005,15 @@ static struct Buffer encode(const struct Buffer *src, int offsetShift, const str
         if (literals) token = token << 3 | (literals < LITERALS_EX_MIN ? literals : 0);
         token |= type->token;
         enc.out[enc.pos++] = token;
-        if (literals >= LITERALS_EX_MIN) push_varint(&enc, literals - LITERALS_EX_MIN);
-        memcpy(enc.out + enc.pos, src->data + pos, literals);
-        enc.pos += literals;
         if (match == MATCH_NEAR) {
             enc.out[enc.pos++] = offsetCode;
         } else if (match == MATCH_FAR) {
             enc.out[enc.pos++] = offsetCode >> 8;
             enc.out[enc.pos++] = offsetCode;
         }
+        if (literals >= LITERALS_EX_MIN) push_varint(&enc, literals - LITERALS_EX_MIN);
+        memcpy(enc.out + enc.pos, src->data + pos, literals);
+        enc.pos += literals;
         if (code >= type->limit) push_varint(&enc, code - type->limit);
         pos = end;
     }
@@ -1074,24 +1075,27 @@ static void verify(const struct Buffer *src, const struct Buffer *packed) {
             match = token >> 6;
             length = (token >> 3) & 7;
             limit = 7;
-            int literals = token & 7;
-            if (!literals) literals = read_varint(&in) + LITERALS_EX_MIN;
-            if (pos + literals > size) fail("verifier: too many literals");
-            for (int i = 0; i < literals; i++) out[pos++] = read_bytes(&in, 1);
         } else {
             match = token < 0xE0 ? MATCH_NEAR : token < 0xF0 ? MATCH_FAR : MATCH_REPEAT;
             limit = match == MATCH_NEAR ? 31 : 15;
             length = token & limit;
         }
 
+        int offset = 0;
+        if (match != MATCH_REPEAT) offset = read_bytes(&in, match == MATCH_NEAR ? 1 : 2);
+        if (hasLiterals) {
+            int literals = token & 7;
+            if (!literals) literals = read_varint(&in) + LITERALS_EX_MIN;
+            if (pos + literals > size) fail("verifier: too many literals");
+            for (int i = 0; i < literals; i++) out[pos++] = read_bytes(&in, 1);
+        }
+
         bool hasVarint = length == limit;
-        int offset;
         if (match == MATCH_REPEAT) {
             offset = hasLiterals ? last : prev;
             length += hasLiterals ? 1 : 2;
             if (!hasLiterals) prev = last;
         } else {
-            offset = read_bytes(&in, match == MATCH_NEAR ? 1 : 2);
             if (!offset && match == MATCH_FAR) break;
             offset <<= offsetShift;
             length += match == MATCH_NEAR ? 2 : 3;

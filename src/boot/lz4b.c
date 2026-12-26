@@ -45,20 +45,57 @@ OPTIMIZE_OS void lz4b_unpack_slow(const uint8_t* restrict inbuf, uint8_t* restri
         lz4b_dma_check(inbuf, &dmaLimit, ctx);
 
         int token = *inbuf;
-        int matchCode = token;
         inbuf++;
 
-        // Repeat matches without literals use the offset before the last one
-        int repeatOffset = prevOffset;
-        int repeatMin = 2;
-        int matchLim;
-        if (token < 0xC0)
+        int hasLiterals = token < 0xC0;
+        int match, matchLen, matchLim;
+        if (hasLiterals)
         {
-            repeatOffset = matchOffset;
-            repeatMin = 1;
+            match = token >> 6;
+            matchLen = token >> 3;
             matchLim = 7;
+        }
+        else
+        {
+            match = token < 0xE0 ? MATCH_NEAR : token < 0xF0 ? MATCH_FAR : MATCH_REPEAT;
+            matchLen = token;
+            matchLim = token < 0xE0 ? 31 : 15;
+        }
+        matchLen &= matchLim;
+        int hasVarint = matchLen == matchLim;
 
-            matchCode >>= 3;
+        if (match == MATCH_REPEAT)
+        {
+            // The last offset stays the same with literals, otherwise it is swapped with the previous one
+            if (hasLiterals)
+            {
+                matchLen += 1;
+            }
+            else
+            {
+                int offset = prevOffset;
+                prevOffset = matchOffset;
+                matchOffset = offset;
+                matchLen += 2;
+            }
+        }
+        else
+        {
+            prevOffset = matchOffset;
+            matchOffset = *inbuf;
+            inbuf++;
+            matchLen += 2;
+            if (match == MATCH_FAR)
+            {
+                matchOffset = (matchOffset << 8) | *inbuf;
+                inbuf++;
+                matchLen += 1;
+            }
+            matchOffset <<= offsetShift;
+        }
+
+        if (hasLiterals)
+        {
             int len = token & 7;
             if (len)
             {
@@ -84,45 +121,11 @@ OPTIMIZE_OS void lz4b_unpack_slow(const uint8_t* restrict inbuf, uint8_t* restri
                 dst += len;
                 lz4b_dma_check(inbuf, &dmaLimit, ctx);
             }
-            token >>= 6;
-        }
-        else
-        {
-            matchLim = token < 0xE0 ? 31 : 15;
-            token = token < 0xE0 ? MATCH_NEAR : token < 0xF0 ? MATCH_FAR : MATCH_REPEAT;
         }
 
-        int matchLen = matchCode & matchLim;
-        int hasVarint = matchLen == matchLim;
-        if (token == MATCH_REPEAT)
-        {
-            // The last offset stays the same with literals, otherwise it is swapped with the previous one
-            if (repeatMin == 2)
-                prevOffset = matchOffset;
-
-            matchOffset = repeatOffset;
-            matchLen += repeatMin;
-        }
-        else
-        {
-            prevOffset = matchOffset;
-            matchOffset = *inbuf;
-            inbuf++;
-            if (token == MATCH_FAR)
-            {
-                matchOffset = (matchOffset << 8) | *inbuf;
-                inbuf++;
-                if (!matchOffset)
-                    return;
-
-                matchLen += 3;
-            }
-            else
-            {
-                matchLen += 2;
-            }
-            matchOffset <<= offsetShift;
-        }
+        // Far match with offset 0, the last literals are already copied
+        if (!matchOffset)
+            return;
 
         if (hasVarint)
         {

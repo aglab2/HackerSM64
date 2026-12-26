@@ -95,7 +95,7 @@ lz4b_unpack_fast:
 .Lloop_checked:
     bgezal $t2, .Lcreate_lines_dma              # enough for up to 7 literals and first 8 bytes of the match
      lb token, 0(inbuf)
-    lbu $t0, 1(inbuf)                           # offset if there are no literals
+    lbu $t0, 1(inbuf)                           # first byte of the offset
     andi $t1, token, 0xE0                       # handlers are 32 bytes apart, so this is already an offset
     addu $t1, jump_base
     jr $t1
@@ -157,59 +157,59 @@ lz4b_unpack_fast:
 # 'match_len' still has the type of the token above MMM: it is M, M + 8 or M - 16.
     .balign 32
 .Ltoken_handlers:
-    beqz len, .Llarge_literals                  # 000MMLLL
-     ldl $t0, 1(inbuf)
-    ldr $t0, 8(inbuf)
+    beqz len, .Llarge_near                      # 000MMLLL
+     ldl $t1, 2(inbuf)
+    ldr $t1, 9(inbuf)
     addu inbuf, len
-    sdl $t0, 0(outbuf)
+    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     b .Lnear_part
-     sdr $t0, 7(outbuf)
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x20
-    beqz len, .Llarge_literals                  # 001MMLLL
-     ldl $t0, 1(inbuf)
-    ldr $t0, 8(inbuf)
+    beqz len, .Llarge_near                      # 001MMLLL
+     ldl $t1, 2(inbuf)
+    ldr $t1, 9(inbuf)
     addu inbuf, len
-    sdl $t0, 0(outbuf)
+    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     b .Lnear_part
-     sdr $t0, 7(outbuf)
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x40
     beqz len, .Llarge_literals                  # 010MMLLL
-     ldl $t0, 1(inbuf)
-    ldr $t0, 8(inbuf)
+     ldl $t1, 1(inbuf)
+    ldr $t1, 8(inbuf)
     addu inbuf, len
-    sdl $t0, 0(outbuf)
+    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     b .Lrepeat_part
-     sdr $t0, 7(outbuf)
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x60
     beqz len, .Llarge_literals                  # 011MMLLL
-     ldl $t0, 1(inbuf)
-    ldr $t0, 8(inbuf)
+     ldl $t1, 1(inbuf)
+    ldr $t1, 8(inbuf)
     addu inbuf, len
-    sdl $t0, 0(outbuf)
+    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     b .Lrepeat_part
-     sdr $t0, 7(outbuf)
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x80
-    beqz len, .Llarge_literals                  # 100MMLLL
-     ldl $t0, 1(inbuf)
-    ldr $t0, 8(inbuf)
-    addu inbuf, len
-    sdl $t0, 0(outbuf)
+    beqz len, .Llarge_far                       # 100MMLLL
+     ldl $t1, 3(inbuf)
+    ldr $t1, 10(inbuf)
+    lbu $t2, 2(inbuf)                           # low byte of the offset
+    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     b .Lfar_part
-     sdr $t0, 7(outbuf)
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0xA0
-    beqz len, .Llarge_literals                  # 101MMLLL
-     ldl $t0, 1(inbuf)
-    ldr $t0, 8(inbuf)
-    addu inbuf, len
-    sdl $t0, 0(outbuf)
+    beqz len, .Llarge_far                       # 101MMLLL
+     ldl $t1, 3(inbuf)
+    ldr $t1, 10(inbuf)
+    lbu $t2, 2(inbuf)                           # low byte of the offset
+    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     b .Lfar_part
-     sdr $t0, 7(outbuf)
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0xC0
     addiu inbuf, 2                              # 110MMMMM, token is M - 64
     move prev_off, match_off
@@ -252,13 +252,14 @@ lz4b_unpack_fast:
     b .Lmatch_long
      nop
 
-# Rest of the tokens with literals, inbuf is 1 byte behind in all of these
+# Rest of the tokens with literals. inbuf is behind by the size of the token without literals, .Lfar_part also has
+# to skip the literals. '_match' labels are for the long literals, everything but match_len is already updated there
 .Lnear_part:
     addu outbuf, len
-    lbu $t0, 1(inbuf)
     move prev_off, match_off
     addiu inbuf, 2
     sllv match_off, $t0, offset_shift
+.Lnear_match:
     bne match_len, const_7, .Lmatch_short
      addiu match_len, 2
     b .Lmatch_varint
@@ -267,6 +268,7 @@ lz4b_unpack_fast:
 .Lrepeat_part:
     addu outbuf, len
     addiu inbuf, 1
+.Lrepeat_match:
     bne match_len, const_15, .Lmatch_short
      addiu match_len, 1 - 8
     b .Lmatch_varint
@@ -274,15 +276,15 @@ lz4b_unpack_fast:
 
 .Lfar_part:
     addu outbuf, len
-    lbu $t0, 1(inbuf)
-    lbu $t1, 2(inbuf)
+    addu inbuf, len
     move prev_off, match_off
     sll $t0, 8
-    or match_off, $t0, $t1
-    beqz match_off, .Lend
-     addiu inbuf, 3
+    or match_off, $t0, $t2
+    addiu inbuf, 3
     sllv match_off, match_off, offset_shift
-    sltiu $t1, match_len, 6 - 16
+.Lfar_match:
+    beqz match_off, .Lend
+     sltiu $t1, match_len, 6 - 16
     bnez $t1, .Lmatch_short
      addiu match_len, 16 + 3
     li $t1, 7 + 3
@@ -352,7 +354,17 @@ lz4b_unpack_fast:
     b .Lloop_dma
      addu outbuf, match_len
 
-.Llarge_literals:                               # $t0 is not used, inbuf is still at the token
+# Offset is saved before the literals are copied, because .Ldma_wait clobbers temporary registers
+.Llarge_far:                                    # inbuf is still at the token
+    lbu $t1, 2(inbuf)
+    addiu inbuf, 1
+    sll $t0, 8
+    or $t0, $t1
+.Llarge_near:
+    move prev_off, match_off
+    sllv match_off, $t0, offset_shift
+    addiu inbuf, 1
+.Llarge_literals:                               # inbuf is 1 byte before the varint
     lb len, 1(inbuf)
     addiu inbuf, 2
     bltzal len, .Lread_large_amount
@@ -360,7 +372,6 @@ lz4b_unpack_fast:
     move v0_st, inbuf
     addiu len, 8
     addu inbuf, len
-    addiu inbuf, -1                             # 1 byte behind, same as after the short literals
 .Lcopy_lit:                                     # DMA and lines are checked once per 2 copies
     subu $t0, v0_st, dma_ptr
     bgezal $t0, .Ldma_wait
@@ -387,13 +398,12 @@ lz4b_unpack_fast:
     bgezal $t0, .Ldma_wait
      subu $t2, outbuf, next_line
     bgezal $t2, .Lcreate_lines                  # for the first 8 bytes of the match
-     li len, 0                                  # outbuf is already correct
-    bltz token, .Lfar_part
      sra match_len, token, 3
-    andi $t1, token, 0x40
-    bnez $t1, .Lrepeat_part
+    bltz token, .Lfar_match
+     andi $t1, token, 0x40
+    beqz $t1, .Lnear_match
      nop
-    b .Lnear_part
+    b .Lrepeat_match
      nop
 
 .Lend:
