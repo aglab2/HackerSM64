@@ -90,6 +90,13 @@
 // 57 to 75 makes data 0.3% larger and loads 0.4% faster. It is multiplied by CYCLE_PRICE, so measure both together
 #define PRICE_MAX (INT_MAX / 2)
 
+// Paths that are more expensive than the cheapest one by this much are dropped, they almost never win later. Has to be
+// below the price of a literal: going from 130 to 120 makes the parser 15% faster and data only 0.01% larger.
+// Without this limit data is 0.06% smaller, but the parser is almost 2 times slower
+#define PRICE_SLACK 120
+// Matches without literals fit longer lengths in the token and are faster to unpack, this is how much it can save
+#define PRICE_NO_LITERALS 170
+
 struct Buffer {
     uint8_t *data;
     int size;
@@ -401,41 +408,45 @@ static void init_match_prices(void) {
 struct Node {
     int price;
     int from;
-    // Packed to 16 bytes, most of the time is spent on copying these. Offsets are up to FAR_REACH << 3
-    uint32_t offset : 24; // last offset
-    uint32_t fromPath : 8;
-    uint32_t prevOffset : 24; // offset before the last one
-    uint32_t match : 4;       // enum MatchKind
-    uint32_t fromState : 4;   // enum State
+    // Offsets are stored without the low bits that are always 0, same as in the file. This way they fit in 16 bits
+    uint16_t offset;     // last offset >> offsetShift
+    uint16_t prevOffset; // offset before the last one
+    uint8_t fromPath;
+    uint8_t match;     // enum MatchKind
+    uint8_t fromState; // enum State
 };
+
+static inline int min_int(int a, int b) {
+    return a < b ? a : b;
+}
 
 // Paths are sorted by price, unused ones are at the end with PRICE_MAX
 struct Position {
     struct Node paths[STATE_COUNT][PATH_COUNT];
 };
 
-static inline void insert_path(struct Node *paths, int pathCount, const struct Node *node) {
-    if (node->price >= paths[pathCount - 1].price) return;
+static inline void insert_path(struct Node *paths, int pathCount, struct Node node) {
+    if (node.price >= paths[pathCount - 1].price) return;
 
     // Replace the path with the same offsets, otherwise the most expensive one
     int i = 0;
-    while (i < pathCount - 1 && (paths[i].offset != node->offset || paths[i].prevOffset != node->prevOffset)) i++;
-    if (node->price >= paths[i].price) return;
+    while (i < pathCount - 1 && (paths[i].offset != node.offset || paths[i].prevOffset != node.prevOffset)) i++;
+    if (node.price >= paths[i].price) return;
 
-    for (; i > 0 && paths[i - 1].price > node->price; i--) paths[i] = paths[i - 1];
-    paths[i] = *node;
+    for (; i > 0 && paths[i - 1].price > node.price; i--) paths[i] = paths[i - 1];
+    paths[i] = node;
 }
 
-// Adds literals from position 'from' to the paths
-static inline void relax_literals(struct Node *to, int pathCount, const struct Node *paths, int from, int price) {
+// Adds literals from position 'from' to the paths, 'limit' is the price that is already too expensive
+static inline void relax_literals(struct Node *to, int pathCount, const struct Node *paths, int from, int price, int limit) {
     for (int i = 0; i < pathCount && paths[i].price < PRICE_MAX; i++) {
         // Paths are sorted by price, the rest of them is not going to be inserted either
-        if (paths[i].price + price >= to[pathCount - 1].price) break;
+        if (paths[i].price + price >= min_int(limit, to[pathCount - 1].price)) break;
         struct Node next = paths[i];
         next.price += price;
         next.from = from;
         next.fromPath = i;
-        insert_path(to, pathCount, &next);
+        insert_path(to, pathCount, next);
     }
 }
 
@@ -448,14 +459,20 @@ static inline void clear_paths(struct Node *paths, int pathCount) {
 
 struct Parser {
     struct Position *positions;
-    int *limits; // price of the last path in STATE_ANY for each position, more expensive ones are not inserted
+    int offsetShift;
+    int *limits; // paths in STATE_ANY with this price or more are not inserted, for each position
 };
 
-static inline void insert_match(const struct Parser *parser, int pos, int pathCount, const struct Node *node) {
+// Price has to be below the limit
+static inline void insert_match(const struct Parser *parser, int pos, int pathCount, struct Node node) {
     struct Node *paths = parser->positions[pos].paths[STATE_ANY];
-    if (parser->limits[pos] == LIMIT_UNUSED) clear_paths(paths, pathCount);
-    insert_path(paths, pathCount, node);
-    parser->limits[pos] = paths[pathCount - 1].price;
+    if (parser->limits[pos] == LIMIT_UNUSED) {
+        clear_paths(paths, pathCount);
+        paths[0] = node;
+    } else {
+        insert_path(paths, pathCount, node);
+    }
+    parser->limits[pos] = min_int(paths[pathCount - 1].price, paths[0].price + PRICE_SLACK);
 }
 
 // Lengths up to 'covered' are skipped, there is a match that is better for them
@@ -471,25 +488,25 @@ static inline void relax_matches(const struct Parser *parser, int pathCount, int
     struct Node next = {
         .from = pos,
         .fromPath = path,
-        .offset = offset,
+        .offset = offset >> parser->offsetShift,
         .prevOffset = keepOffsets ? from->prevOffset : from->offset,
         .match = match,
         .fromState = state,
     };
+    int fromPrice = from->price;
+    const int *limits = &parser->limits[pos];
 
     if (maxLength > NICE_LENGTH) {
-        next.price = from->price + match_price(state, match, offset, maxLength);
-        insert_match(parser, pos + maxLength, pathCount, &next);
+        next.price = fromPrice + match_price(state, match, offset, maxLength);
+        if (next.price < limits[maxLength]) insert_match(parser, pos + maxLength, pathCount, next);
         return;
     }
 
     int kind = offset > CACHED_REACH ? OFFSET_MISSED : offset < 8 ? offset : OFFSET_CACHED;
     const int *prices = matchPrices[state][match][kind];
-    const int *limits = &parser->limits[pos];
-    int fromPrice = from->price;
     for (int length = minLength; length <= maxLength; length++) {
         next.price = fromPrice + prices[length];
-        if (next.price < limits[length]) insert_match(parser, pos + length, pathCount, &next);
+        if (next.price < limits[length]) insert_match(parser, pos + length, pathCount, next);
     }
 }
 
@@ -511,11 +528,11 @@ static struct Match clip_match(const struct Match *match, int limit) {
 }
 
 // Positions are relative to the 'start'
-static inline struct Position *parse_paths(const struct Buffer *src, const struct Matches *matches, int start, int end,
-                                           int pathCount) {
+static inline struct Position *parse_paths(const struct Buffer *src, const struct Matches *matches, int offsetShift,
+                                           int start, int end, int pathCount) {
     int size = end - start;
     struct Position *positions = allocate((size + 1) * sizeof(*positions));
-    struct Parser parser = { positions, allocate((size + 1) * sizeof(int)) };
+    struct Parser parser = { positions, offsetShift, allocate((size + 1) * sizeof(int)) };
     for (int i = 0; i <= size; i++) parser.limits[i] = LIMIT_UNUSED;
     clear_paths(positions[0].paths[STATE_ANY], pathCount);
     positions[0].paths[STATE_ANY][0].price = 0;
@@ -530,6 +547,8 @@ static inline struct Position *parse_paths(const struct Buffer *src, const struc
         struct Node *literalPaths = positions[i].paths[STATE_LITERALS];
         clear_paths(literalPaths, pathCount);
         if (parser.limits[i] == LIMIT_UNUSED) clear_paths(positions[i].paths[STATE_ANY], pathCount);
+        int anyPrice = positions[i].paths[STATE_ANY][0].price;
+        int limit = min_int(PRICE_MAX, anyPrice + PRICE_SLACK);
         if (i >= LITERALS_EX_MIN) {
             for (int path = 0; path < pathCount && longPaths[path].price < PRICE_MAX; path++) {
                 struct Node node = longPaths[path];
@@ -540,31 +559,42 @@ static inline struct Position *parse_paths(const struct Buffer *src, const struc
                 longPaths[to] = node;
             }
             int from = i - LITERALS_EX_MIN;
-            relax_literals(longPaths, pathCount, positions[from].paths[STATE_ANY], from, literals_price(LITERALS_EX_MIN));
-            for (int path = 0; path < pathCount && longPaths[path].price < PRICE_MAX; path++) {
-                insert_path(literalPaths, pathCount, &longPaths[path]);
+            relax_literals(longPaths, pathCount, positions[from].paths[STATE_ANY], from,
+                           literals_price(LITERALS_EX_MIN), PRICE_MAX);
+            for (int path = 0; path < pathCount && longPaths[path].price < limit; path++) {
+                insert_path(literalPaths, pathCount, longPaths[path]);
+                limit = min_int(limit, literalPaths[0].price + PRICE_SLACK);
             }
         }
         for (int length = 1; length < LITERALS_EX_MIN && length <= i; length++) {
-            relax_literals(literalPaths, pathCount, positions[i - length].paths[STATE_ANY], i - length, literals_price(length));
+            const struct Node *paths = positions[i - length].paths[STATE_ANY];
+            relax_literals(literalPaths, pathCount, paths, i - length, literals_price(length), limit);
+            limit = min_int(limit, literalPaths[0].price + PRICE_SLACK);
         }
 
         struct Match near = clip_match(&matches->near[start + i], size - i);
         struct Match cached = clip_match(&matches->cached[start + i], size - i);
         struct Match far = clip_match(&matches->far[start + i], size - i);
+        // Cheapest prices of the other state. If it is cheaper, new matches from this one almost never win
+        int literalsPrice = literalPaths[0].price;
+        const int otherPrices[STATE_COUNT] = {
+            [STATE_ANY] = literalsPrice + PRICE_NO_LITERALS,
+            [STATE_LITERALS] = anyPrice,
+        };
+        limit = min_int(anyPrice, literalsPrice) + PRICE_SLACK;
         int lastRepeat = 0;
         int lastRepeatLength = 0;
         for (int state = 0; state < STATE_COUNT; state++) {
             for (int path = 0; path < pathCount; path++) {
                 const struct Node *node = &positions[i].paths[state][path];
-                if (node->price >= PRICE_MAX) break;
+                if (node->price > limit) break;
 
-                int repeat = state == STATE_LITERALS ? node->offset : node->prevOffset;
+                int repeat = (state == STATE_LITERALS ? node->offset : node->prevOffset) << offsetShift;
                 if (repeat != lastRepeat) {
                     lastRepeat = repeat;
                     lastRepeatLength = repeat_length(src, start + i, end, repeat);
                 }
-                if (path == 0) {
+                if (path == 0 && node->price < otherPrices[state]) {
                     relax_matches(&parser, pathCount, i, state, path, MATCH_NEAR, near.offset, 0, near.length);
                     relax_matches(&parser, pathCount, i, state, path, MATCH_FAR, cached.offset, covered_length(&near), cached.length);
                     relax_matches(&parser, pathCount, i, state, path, MATCH_FAR, far.offset, covered_length(&cached), far.length);
@@ -650,7 +680,7 @@ static struct Buffer encode(const struct Buffer *src, int offsetShift, const str
             const struct Node *node = steps[count - 1];
             match = node->match;
             literals = node->from - pos;
-            offsetCode = node->offset >> offsetShift;
+            offsetCode = node->offset;
             code = end - node->from - matchTypes[node->fromState][match].min;
         }
         count--;
@@ -778,7 +808,7 @@ static int64_t sampled_price(const struct Buffer *src, int offsetShift) {
         }
         int end = src->size < SAMPLE_MIN_SIZE ? src->size : start + SAMPLE_SIZE;
         if (end > src->size) end = src->size;
-        struct Position *positions = parse_paths(src, &matches, start, end, 1);
+        struct Position *positions = parse_paths(src, &matches, offsetShift, start, end, 1);
         price += parsed_price(positions, end - start);
         free(positions);
         start = end;
@@ -801,7 +831,7 @@ static struct Buffer compress(const struct Buffer *src) {
     }
 
     struct Matches matches = find_matches(src, bestShift, false);
-    struct Position *positions = parse_paths(src, &matches, 0, src->size, PATH_COUNT);
+    struct Position *positions = parse_paths(src, &matches, bestShift, 0, src->size, PATH_COUNT);
     struct Buffer packed = encode(src, bestShift, positions);
     free(positions);
     free_matches(&matches);
