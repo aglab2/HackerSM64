@@ -6,7 +6,6 @@
 #define next_line   $s5     /* first output line that is not in cache yet, minus 15 */
 #define match_off   $s6     /* also the last offset, used by repeat matches */
 #define v0_st       $s7
-#define last_line   $s8     /* last 2 lines that can be created start before this, minus 15 */
 
 #define dma_ptr     $v0
 
@@ -27,6 +26,10 @@
  */
 #define DMA_MARGIN  32
 
+/*
+ * Lines are created in pairs without checking for the end of the output, so up to 32 bytes after the output
+ * (aligned to 16) are filled with garbage. Output buffer must have LZ4B_OUTPUT_PADDING bytes for that.
+ */
 #define CACHE_CREATE_DIRTY_EXCLUSIVE_D 0x0D
 
 #ifdef LZ4B
@@ -48,10 +51,8 @@ lz4b_unpack_fast:
     sw $s5, 0x2C($sp)
     sw $s6, 0x30($sp)
     sw $s7, 0x34($sp)
-    sw $s8, 0x38($sp)
     sw $a2, DMA_CTX($sp)
 
-    lw $t0, 4($a0)                              # decompressed size
     lbu offset_shift, 8($a0)
     move outbuf, $a1
 
@@ -59,9 +60,6 @@ lz4b_unpack_fast:
     addiu next_line, outbuf, 15                 # first line that starts inside of the output
     and next_line, $t1
     addiu next_line, -15
-    addu last_line, outbuf, $t0                 # line that has the end of the output is not created
-    and last_line, $t1
-    addiu last_line, -15 - 16                   # lines are created in pairs
 
     move dma_ptr, $a0
     addiu inbuf, $a0, 16
@@ -373,7 +371,6 @@ lz4b_unpack_fast:
     lw $s5, 0x2C($sp)
     lw $s6, 0x30($sp)
     lw $s7, 0x34($sp)
-    lw $s8, 0x38($sp)
     jr $ra
      addiu $sp, $sp, 0x48
 
@@ -395,27 +392,23 @@ lz4b_unpack_fast:
 
 # Same as .Lcreate_lines but clobbers everything that .Ldma_wait does
 .Lcreate_lines_dma:
-    subu $a1, inbuf, dma_ptr
-    bltz $a1, .Lcreate_lines_checked
-     slt $a1, next_line, last_line
+    subu $t2, inbuf, dma_ptr
+    bltz $t2, .Lcreate_lines_bumped
+     addiu next_line, 32
     sw $ra, SAVED_RA2($sp)
     bal .Ldma_wait
      nop
-    lw $ra, SAVED_RA2($sp)
+    b .Lcreate_lines_bumped
+     lw $ra, SAVED_RA2($sp)
 
 # Must be called before up to 16 bytes are written to outbuf if outbuf >= next_line.
-# Clobbers only $a1
+# Does not clobber anything
 .Lcreate_lines:
-    slt $a1, next_line, last_line
-.Lcreate_lines_checked:
-    beqz $a1, .Lcreate_lines_skip
-     addiu next_line, 32
+    addiu next_line, 32
+.Lcreate_lines_bumped:
     cache CACHE_CREATE_DIRTY_EXCLUSIVE_D, (15 - 32)(next_line)
     jr $ra
      cache CACHE_CREATE_DIRTY_EXCLUSIVE_D, (15 - 16)(next_line)
-.Lcreate_lines_skip:
-    jr $ra
-     nop
 
 .Lread_large_amount:
     li shift, 7

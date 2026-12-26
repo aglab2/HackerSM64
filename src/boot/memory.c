@@ -411,7 +411,11 @@ void *load_segment_decompress(s32 segment, u8 *srcStart, u8 *srcEnd) {
 # else
         dma_read(compressed, srcStart, srcEnd);
 # endif
+#ifdef LZ4B
+        dest = main_pool_alloc(*size + LZ4B_OUTPUT_PADDING, MEMORY_POOL_LEFT);
+#else
         dest = main_pool_alloc(*size, MEMORY_POOL_LEFT);
+#endif
 #endif
         if (dest != NULL) {
             osSyncPrintf("start decompress\n");
