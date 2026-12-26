@@ -85,6 +85,7 @@ lz4b_unpack_fast:
 # Tokens are described in tools/lz4bpack.c
 # DMA is only checked when lines are created, see DMA_MARGIN. Everything that creates lines by itself or has
 # a varint must return to .Lloop_dma instead.
+# Token is sign extended, so without literals it is 'M - 64', 'M - 32' or 'M - 16' and M does not have to be masked.
 .Lloop:
     subu $t2, outbuf, next_line
 .Lloop_checked:
@@ -96,16 +97,15 @@ lz4b_unpack_fast:
     beqz $t1, .Lliterals_far
      andi $t1, token, 0x20
     bnez $t1, .Lno_literals_far
-     andi len, token, 31
+     addiu inbuf, 2
 
-    move prev_off, match_off                    # 110MMMMM
-    addiu inbuf, 2
+    move prev_off, match_off                    # 110MMMMM, token is M - 64
     sllv match_off, $t0, offset_shift
-    sltiu $t1, len, 7
+    sltiu $t1, token, 7 - 64
     bnez $t1, .Lmatch_short
-     addiu match_len, len, 2
-    li $t1, 31
-    bne len, $t1, .Lmatch_long
+     addiu match_len, token, 64 + 2
+    li $t1, 31 - 64
+    bne token, $t1, .Lmatch_long
      nop
 
 .Lmatch_varint:
@@ -222,36 +222,35 @@ lz4b_unpack_fast:
     b .Lmatch_long
      nop
 
-.Lno_literals_far:
+.Lno_literals_far:                              # inbuf is already 2 bytes ahead
     andi $t1, token, 0x10
     bnez $t1, .Lno_literals_repeat
-     andi len, token, 15
-    lbu $t1, 2(inbuf)                           # 1110MMMM
-    move prev_off, match_off
+     lbu $t1, 0(inbuf)
+    move prev_off, match_off                    # 1110MMMM, token is M - 32
     sll $t0, 8
     or match_off, $t0, $t1
     beqz match_off, .Lend
-     addiu inbuf, 3
+     addiu inbuf, 1
     sllv match_off, match_off, offset_shift
-    sltiu $t1, len, 6
+    sltiu $t1, token, 6 - 32
     bnez $t1, .Lmatch_short
-     addiu match_len, len, 3
-    li $t1, 15
-    beq len, $t1, .Lmatch_varint
+     addiu match_len, token, 32 + 3
+    li $t1, 15 - 32
+    beq token, $t1, .Lmatch_varint
      nop
     b .Lmatch_long
      nop
 
-.Lno_literals_repeat:                           # 1111MMMM
+.Lno_literals_repeat:                           # 1111MMMM, token is M - 16
     move $t0, match_off
     move match_off, prev_off
     move prev_off, $t0
-    addiu inbuf, 1
-    sltiu $t1, len, 7
+    addiu inbuf, -1
+    sltiu $t1, token, 7 - 16
     bnez $t1, .Lmatch_short
-     addiu match_len, len, 2
-    li $t1, 15
-    beq len, $t1, .Lmatch_varint
+     addiu match_len, token, 16 + 2
+    li $t1, 15 - 16
+    beq token, $t1, .Lmatch_varint
      nop
     b .Lmatch_long
      nop
