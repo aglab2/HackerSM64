@@ -560,7 +560,7 @@ struct MatchType {
 };
 
 static const struct MatchType matchTypes[STATE_COUNT][MATCH_COUNT] = {
-    [STATE_ANY] = { [MATCH_NEAR] = { 0xC0, 2, 31, 23 }, [MATCH_REPEAT] = { 0xF0, 2, 15, 28 }, [MATCH_FAR] = { 0xE0, 3, 15, 30 } },
+    [STATE_ANY] = { [MATCH_NEAR] = { 0xC0, 2, 31, 24 }, [MATCH_REPEAT] = { 0xF0, 2, 15, 28 }, [MATCH_FAR] = { 0xE0, 3, 15, 31 } },
     [STATE_LITERALS] = { [MATCH_NEAR] = { 0x00, 2, 7, 30 }, [MATCH_REPEAT] = { 0x40, 1, 7, 28 }, [MATCH_FAR] = { 0x80, 3, 7, 37 } },
 };
 
