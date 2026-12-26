@@ -2,6 +2,7 @@
 #define MAIN_H
 
 #include "config.h"
+#include "boot/dma_async.h"
 
 enum VIModes {
     MODE_NTSC,
@@ -68,7 +69,7 @@ extern OSMesgQueue gSPTaskMesgQueue;
 extern OSMesgQueue gRumblePakSchedulerMesgQueue;
 extern OSMesgQueue gRumbleThreadVIMesgQueue;
 #endif
-extern OSMesg gDmaMesgBuf[1];
+extern OSMesg gDmaMesgBuf[DMA_ASYNC_QUEUE_DEPTH];
 extern OSMesg gPIMesgBuf[32];
 extern OSMesg gSIEventMesgBuf[1];
 extern OSMesg gIntrMesgBuf[16];

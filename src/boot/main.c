@@ -50,7 +50,7 @@ OSMesgQueue gPIMesgQueue;
 OSMesgQueue gIntrMesgQueue;
 OSMesgQueue gSPTaskMesgQueue;
 
-OSMesg gDmaMesgBuf[1];
+OSMesg gDmaMesgBuf[DMA_ASYNC_QUEUE_DEPTH];
 OSMesg gPIMesgBuf[32];
 OSMesg gSIEventMesgBuf[1];
 OSMesg gIntrMesgBuf[16];
