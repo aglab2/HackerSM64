@@ -10,9 +10,9 @@
  *   u8  unused[7]
  *
  * Tokens, LLL is the length of literals and M is the code for the length of the match:
- *   00LLLMMM - literals, near match
- *   01LLLMMM - literals, repeat match: same offset as in the last match
- *   10LLLMMM - literals, far match
+ *   00MMMLLL - literals, near match
+ *   01MMMLLL - literals, repeat match: same offset as in the last match
+ *   10MMMLLL - literals, far match
  *   110MMMMM - near match
  *   1110MMMM - far match
  *   1111MMMM - repeat match: offset that was used before the last one, they are swapped
@@ -1000,8 +1000,9 @@ static struct Buffer encode(const struct Buffer *src, int offsetShift, const str
         count--;
 
         const struct MatchType *type = &matchTypes[literals ? STATE_LITERALS : STATE_ANY][match];
-        int token = type->token | (code < type->limit ? code : type->limit);
-        if (literals && literals < LITERALS_EX_MIN) token |= literals << 3;
+        int token = min_int(code, type->limit);
+        if (literals) token = token << 3 | (literals < LITERALS_EX_MIN ? literals : 0);
+        token |= type->token;
         enc.out[enc.pos++] = token;
         if (literals >= LITERALS_EX_MIN) push_varint(&enc, literals - LITERALS_EX_MIN);
         memcpy(enc.out + enc.pos, src->data + pos, literals);
@@ -1071,9 +1072,9 @@ static void verify(const struct Buffer *src, const struct Buffer *packed) {
         bool hasLiterals = token < 0xC0;
         if (hasLiterals) {
             match = token >> 6;
-            length = token & 7;
+            length = (token >> 3) & 7;
             limit = 7;
-            int literals = (token >> 3) & 7;
+            int literals = token & 7;
             if (!literals) literals = read_varint(&in) + LITERALS_EX_MIN;
             if (pos + literals > size) fail("verifier: too many literals");
             for (int i = 0; i < literals; i++) out[pos++] = read_bytes(&in, 1);

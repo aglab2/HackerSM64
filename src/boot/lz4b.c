@@ -45,7 +45,7 @@ OPTIMIZE_OS void lz4b_unpack_slow(const uint8_t* restrict inbuf, uint8_t* restri
         lz4b_dma_check(inbuf, &dmaLimit, ctx);
 
         int token = *inbuf;
-        const int matchCode = token;
+        int matchCode = token;
         inbuf++;
 
         // Repeat matches without literals use the offset before the last one
@@ -58,7 +58,8 @@ OPTIMIZE_OS void lz4b_unpack_slow(const uint8_t* restrict inbuf, uint8_t* restri
             repeatMin = 1;
             matchLim = 7;
 
-            int len = (token >> 3) & 7;
+            matchCode >>= 3;
+            int len = token & 7;
             if (len)
             {
                 const uint64_t data = GET_UNALIGNED8(inbuf);
