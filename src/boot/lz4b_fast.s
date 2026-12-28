@@ -101,9 +101,18 @@ lz4b_unpack_fast:
     jr $t1
      andi len, token, 7                         # only used if there are literals
 
-.Lmatch_near_long:
-    bne token, $t1, .Lmatch_long
-     nop
+.Lno_literals_repeat:                           # 1111MMMM, token is M - 16
+    move $t0, match_off
+    move match_off, prev_off
+    move prev_off, $t0
+    addiu inbuf, 1
+    sltiu $t1, token, 7 - 16
+    bnez $t1, .Lmatch_short
+     addiu match_len, token, 16 + 2
+    li $t1, 15 - 16
+.Lmatch_check_varint:                           # $t1 is the token with all bits of M set
+    bne token, $t1, .Lmatch_long_copy
+     subu v0_st, outbuf, match_off              # not used by varint
 
 .Lmatch_varint:
     lb len, 0(inbuf)
@@ -114,6 +123,7 @@ lz4b_unpack_fast:
 
 .Lmatch_long:                                   # match_len >= 8, lines are created only for the first 8 bytes
     subu v0_st, outbuf, match_off
+.Lmatch_long_copy:
     ldl $t0, 0(v0_st)
     ldr $t0, 7(v0_st)
     sltiu $t1, match_off, 8
@@ -217,7 +227,7 @@ lz4b_unpack_fast:
     sltiu $t1, token, 7 - 64
     bnez $t1, .Lmatch_short
      addiu match_len, token, 64 + 2
-    b .Lmatch_near_long
+    b .Lmatch_check_varint
      li $t1, 31 - 64
     .org .Ltoken_handlers + 0xE0
     andi $t1, token, 0x10
@@ -232,25 +242,8 @@ lz4b_unpack_fast:
     sltiu $t1, token, 6 - 32
     bnez $t1, .Lmatch_short
      addiu match_len, token, 32 + 3
-    li $t1, 15 - 32
-    beq token, $t1, .Lmatch_varint
-     nop
-    b .Lmatch_long
-     nop
-
-.Lno_literals_repeat:                           # 1111MMMM, token is M - 16
-    move $t0, match_off
-    move match_off, prev_off
-    move prev_off, $t0
-    addiu inbuf, 1
-    sltiu $t1, token, 7 - 16
-    bnez $t1, .Lmatch_short
-     addiu match_len, token, 16 + 2
-    li $t1, 15 - 16
-    beq token, $t1, .Lmatch_varint
-     nop
-    b .Lmatch_long
-     nop
+    b .Lmatch_check_varint
+     li $t1, 15 - 32
 
 # Rest of the tokens with literals. inbuf is behind by the size of the token without literals, .Lfar_part also has
 # to skip the literals. '_match' labels are for the long literals, everything but match_len is already updated there
