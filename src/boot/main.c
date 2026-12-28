@@ -364,6 +364,8 @@ void thread3_main(UNUSED void *arg) {
 #ifndef UNF
     crash_screen_init();
 #endif
+    extern void lz4b_bench(void);
+    lz4b_bench();
 
 #ifdef UNF
     debug_initialize();
