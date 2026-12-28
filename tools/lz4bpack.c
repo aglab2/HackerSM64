@@ -52,12 +52,8 @@
 // Matches longer than this are always taken in full
 #define NICE_LENGTH 128
 
-// Match finder gives up after this many positions with the same prefix. 256 makes data 0.06% smaller,
-// but packing is 10% slower
-#define MAX_DEPTH 32
-_Static_assert(MAX_DEPTH <= UINT8_MAX, "depth is stored in a byte");
-// Positions that are going to be searched later are loaded in cache this early
-#define PREFETCH_DISTANCE 16
+// Match finder gives up after this many positions in the tree. 32 makes data 0.02% larger and is not faster
+#define MAX_DEPTH 254
 
 // Cheapest paths that are kept for each state of the parser, all with different offsets for the repeat matches.
 // Path that is not the cheapest one yet can win later if its offsets are used again. Only the cheapest one starts
@@ -73,7 +69,6 @@ _Static_assert(MAX_DEPTH <= UINT8_MAX, "depth is stored in a byte");
 #define SAMPLE_PERIOD 0x1000
 // Smaller files are parsed whole, there are not enough samples to pick the right shift
 #define SAMPLE_MIN_SIZE 0x10000
-#define SAMPLE_DEPTH 8
 
 // Price is in 1/16 of a bit. Time to unpack is a part of the price too: CYCLE_PRICE is how much data is worth
 // spending to save 1 CPU cycle, 0 gives the smallest output.
@@ -149,30 +144,11 @@ static int varint_size(int value) {
 
 // MARK: Match finder
 
-enum Reach {
-    REACH_NEAR,
-    REACH_CACHED,
-    REACH_FAR,
-    REACH_COUNT,
-};
-
-// Longest matches for each position. Closer ones can be shorter, but they are smaller or faster to unpack
+// Matches for each position from 'starts[pos]' to 'starts[pos + 1]', from the shortest to the longest.
+// Each one is the closest for its length, so offsets only grow too
 struct Matches {
-    struct Match reaches[REACH_COUNT];
-};
-
-struct Entry {
-    int pos;
-    uint32_t tail; // last 4 bytes of the prefix, most of the wrong positions are skipped without looking at the data
-};
-
-// Positions with the same hash of the first 'bytes' bytes are next to each other in 'entries' from the first to the
-// last, so search goes over the memory in order. Linked lists have a cache miss for each position
-struct Chain {
-    int enough; // longer matches are found by the previous chain, so search can be stopped after this length
-    struct Entry *entries;
-    int *indices; // index of the entry for each position
-    uint8_t *depths; // how many entries to look at for each position
+    struct Match *list;
+    int *starts;
 };
 
 static uint32_t hash_bytes(const uint8_t *data, int bytes, int alignment) {
@@ -188,11 +164,6 @@ static uint32_t hash_bytes(const uint8_t *data, int bytes, int alignment) {
     uint64_t hash = ((alignment + 1) ^ value) * 0x9E3779B97F4A7C15ull;
     hash ^= hash >> 32;
     return hash * 0x9E3779B97F4A7C15ull >> (64 - HASH_BITS);
-}
-
-// Checks that both have the same 'bytes' bytes before the 'end'
-static inline bool same_tail(const uint8_t *a, const uint8_t *b, int end, int bytes) {
-    return !memcmp(a + end - bytes, b + end - bytes, bytes);
 }
 
 static int match_length(const uint8_t *a, const uint8_t *b, int limit) {
@@ -226,307 +197,119 @@ static struct Range next_sample(int pos, int size) {
     return (struct Range) { min_int(end - SAMPLE_SIZE, size), min_int(end, size) };
 }
 
-static inline uint32_t load_u32(const uint8_t *data) {
-    uint32_t value;
-    memcpy(&value, data, sizeof(value));
-    return value;
+static int *create_heads(int count) {
+    int *heads = allocate_raw(count * sizeof(*heads));
+    memset(heads, -1, count * sizeof(*heads));
+    return heads;
 }
 
-static inline uint32_t prefix_tail(const uint8_t *data, int bytes) {
-    return load_u32(data + bytes - 4);
+static inline int replace_head(int *head, int pos) {
+    int previous = *head;
+    *head = pos;
+    return previous;
 }
 
-static inline struct Chain create_chain(const struct Buffer *src, int bytes, int enough, int align) {
+// Finds the closest match for each length with offsets that are multiples of '1 << offsetShift'.
+// Matches of 2 and 3 bytes only look at the last position with the same bytes. Longer ones are in the binary trees, one
+// for each hash of 4 bytes. Position is always above the older ones and the data after it is sorted: lower on the left
+// and higher on the right. Search for a new position splits the tree in two, and they become its left and right sons
+static struct Matches find_matches(const struct Buffer *src, int offsetShift) {
     const uint8_t *data = src->data;
-    int count = max_int(src->size - bytes + 1, 0);
-    struct Chain chain = {
-        .enough = enough,
-        .entries = allocate_raw((count + 1) * sizeof(*chain.entries)),
-        .indices = allocate_raw((count + 1) * sizeof(*chain.indices)),
-        .depths = allocate_raw((count + 1) * sizeof(*chain.depths)),
-    };
-    uint16_t *hashes = allocate_raw((count + 1) * sizeof(*hashes));
-    int *ends = allocate((1 << HASH_BITS) * sizeof(*ends));
-    uint8_t *depths = allocate((1 << HASH_BITS) * sizeof(*depths));
-
-    for (int i = 0; i < count; i++) {
-        hashes[i] = hash_bytes(data + i, bytes, i & (align - 1));
-        ends[hashes[i]]++;
-    }
-    int total = 0;
-    for (int i = 0; i < 1 << HASH_BITS; i++) {
-        int bucketSize = ends[i];
-        ends[i] = total;
-        total += bucketSize;
-    }
-    for (int i = 0; i < count; i++) {
-        int index = ends[hashes[i]]++;
-        int depth = depths[hashes[i]];
-        chain.entries[index] = (struct Entry) { i, prefix_tail(data + i, bytes) };
-        chain.indices[i] = index;
-        chain.depths[i] = depth;
-        depths[hashes[i]] = depth + (depth < MAX_DEPTH);
-    }
-
-    free(hashes);
-    free(ends);
-    free(depths);
-    return chain;
-}
-
-static void free_chain(struct Chain *chain) {
-    free(chain->entries);
-    free(chain->indices);
-    free(chain->depths);
-}
-
-struct Search {
-    const uint8_t *data;
-    int limits[REACH_COUNT];  // largest offsets, sorted: every reach includes all matches of the previous one
-    int align;
-    int size;
-};
-
-// Fills 'best' for reaches that are pending, returns how many of them still have no match
-static inline int search_chain(const struct Search *search, const struct Chain *chain, int bytes, int i,
-                               struct Match *best, const struct Match *last, enum Reach *pending, int pendingCount) {
-    const uint8_t *data = search->data;
-    const struct Entry *entries = chain->entries;
-    int limit = search->size - i;
-    int index = chain->indices[i] - 1;
-    int start = index + 1 - chain->depths[i];
-    uint32_t prefixTail = prefix_tail(data + i, bytes);
-    struct Match found = { 0, 0 };
-    int missing = 0;
-
-    for (int next = 0; next < pendingCount; next++) {
-        enum Reach reach = pending[next];
-        int minPos = i - search->limits[reach];
-        int need = max_int(found.length + 1, bytes);
-        // Last match without the first byte is here too if it is not too deep, so shorter ones are not interesting
-        int known = min_int(last[reach].length - 1, chain->enough);
-        if (known > need && chain->indices[i - last[reach].offset] >= start) need = known;
-
-        for (; index >= start && entries[index].pos >= minPos; index--) {
-            if (entries[index].tail != prefixTail) continue;
-            int pos = entries[index].pos;
-            if (need > bytes && !same_tail(data + pos, data + i, need, 4)) continue;
-            if ((i - pos) & (search->align - 1)) continue;
-            int length = match_length(data + pos, data + i, limit);
-            if (length < need) continue;
-            found = (struct Match) { length, i - pos };
-            if (length >= chain->enough || length == limit) {
-                while (next < pendingCount) best[pending[next++]] = found;
-                return missing;
-            }
-            need = length + 1;
-        }
-
-        if (found.length) {
-            best[reach] = found;
-        } else {
-            pending[missing++] = reach;
-        }
-    }
-    return missing;
-}
-
-static struct Search create_search(const struct Buffer *src, int offsetShift) {
+    int size = src->size;
+    int align = 1 << offsetShift;
+    int nearReach = NEAR_REACH << offsetShift;
     int farReach = FAR_REACH << offsetShift;
-    return (struct Search) {
-        .data = src->data,
-        .limits = {
-            [REACH_NEAR] = NEAR_REACH << offsetShift,
-            [REACH_CACHED] = min_int(farReach, CACHED_REACH),
-            [REACH_FAR] = farReach,
-        },
-        .align = 1 << offsetShift,
-        .size = src->size,
-    };
-}
+    int *heads2 = create_heads(0x10000 << offsetShift);
+    int *heads3 = create_heads(1 << HASH_BITS);
+    int *heads4 = create_heads(1 << HASH_BITS);
+    int (*sons)[2] = allocate_raw((size + 1) * sizeof(*sons));
 
-// Continue long matches from the previous position, otherwise search takes forever on repeating data.
-// Returns how many reaches still have to be searched
-static inline int continue_matches(struct Match *best, enum Reach *pending) {
-    int pendingCount = 0;
-    for (int reach = 0; reach < REACH_COUNT; reach++) {
-        if (best[reach].length > NICE_LENGTH) {
-            best[reach].length--;
-        } else {
-            best[reach] = (struct Match) { 0, 0 };
-            pending[pendingCount++] = reach;
+    int count = 0;
+    int capacity = 4 * size + NICE_LENGTH + 2;
+    struct Matches matches = {
+        .list = allocate_raw(capacity * sizeof(*matches.list)),
+        .starts = allocate_raw((size + 2) * sizeof(*matches.starts)),
+    };
+    // Long match continues from the previous position, otherwise comparing takes forever on repeating data
+    struct Match last = { 0, 0 };
+    for (int i = 0; i < size; i++) {
+        matches.starts[i] = count;
+        if (capacity - count < NICE_LENGTH + 2) {
+            capacity *= 2;
+            matches.list = realloc(matches.list, capacity * sizeof(*matches.list));
+            if (!matches.list) fail("out of memory");
         }
-    }
-    return pendingCount;
-}
+        struct Match previous = last;
+        last = (struct Match) { 0, 0 };
 
-// Low 16 bits of the last position for each pair of bytes and alignment, only near matches can be that short
-static inline uint16_t *find_pair(uint16_t *pairs, const uint8_t *data, int i, int offsetShift) {
-    return &pairs[((data[i] << 8 | data[i + 1]) << offsetShift) | (i & ((1 << offsetShift) - 1))];
-}
+        int limit = size - i;
+        int niceLimit = min_int(limit, NICE_LENGTH);
+        int alignment = i & (align - 1);
+        int best = 1;
+        if (limit < 2) continue;
+        // Only near matches can be that short
+        int pos = replace_head(&heads2[(data[i] << 8 | data[i + 1]) << offsetShift | alignment], i);
+        if (pos >= 0 && i - pos <= nearReach) {
+            best = match_length(data + pos, data + i, niceLimit);
+            matches.list[count++] = (struct Match) { best, i - pos };
+        }
 
-static inline void match_pair(const struct Search *search, uint16_t *pair, int i, struct Match *best) {
-    const uint8_t *data = search->data;
-    int offset = (uint16_t) (i - *pair);
-    *pair = i;
-    if (best[REACH_NEAR].length) return;
-    // Position can be too old or not set at all, then there is no match with this offset
-    if (!offset || offset > search->limits[REACH_NEAR] || offset > i || offset & (search->align - 1)) return;
-    if (data[i - offset] == data[i] && data[i - offset + 1] == data[i + 1]) best[REACH_NEAR] = (struct Match) { 2, offset };
-}
-
-static struct Matches *allocate_matches(int size) {
-    struct Matches *matches = allocate_raw((size + 2) * sizeof(*matches));
-    // There are no matches in the last byte and after the end
-    memset(&matches[max_int(size - 1, 0)], 0, 2 * sizeof(*matches));
-    return matches;
-}
-
-// Linked lists are slower to search, but faster to build. They are used for the samples, where most of the positions are
-// only added and not searched, and for the shortest prefix, where the first match is always enough
-struct List {
-    int *heads;
-    int *prevs;
-};
-
-static struct List create_list(int size) {
-    struct List list = {
-        .heads = allocate_raw((1 << HASH_BITS) * sizeof(int)),
-        .prevs = allocate_raw((size + 1) * sizeof(int)),
-    };
-    memset(list.heads, -1, (1 << HASH_BITS) * sizeof(int));
-    return list;
-}
-
-static void free_list(struct List *list) {
-    free(list->heads);
-    free(list->prevs);
-}
-
-static inline void push_positions(const struct Buffer *src, struct List *list, int bytes, int align, int start, int end) {
-    int *heads = list->heads;
-    int *prevs = list->prevs;
-    end = min_int(end, src->size - bytes + 1);
-    for (int i = start; i < end; i++) {
-        uint32_t hash = hash_bytes(src->data + i, bytes, i & (align - 1));
-        prevs[i] = heads[hash];
-        heads[hash] = i;
-    }
-}
-
-// Same as 'search_chain', position 'i' has to be the last one in the list
-static inline int search_list(const struct Search *search, const struct List *list, int bytes, int enough,
-                              int depth, int i, struct Match *best, enum Reach *pending, int pendingCount) {
-    const uint8_t *data = search->data;
-    int limit = search->size - i;
-    int pos = list->prevs[i];
-    struct Match found = { 0, 0 };
-    int missing = 0;
-
-    for (int next = 0; next < pendingCount; next++) {
-        enum Reach reach = pending[next];
-        int minPos = max_int(i - search->limits[reach], 0);
-        for (; pos >= minPos && depth > 0; pos = list->prevs[pos], depth--) {
-            if ((i - pos) & (search->align - 1)) continue;
-            int length = match_length(data + pos, data + i, limit);
-            if (length < bytes || length <= found.length) continue;
-            found = (struct Match) { length, i - pos };
-            if (length >= enough || length == limit) {
-                while (next < pendingCount) best[pending[next++]] = found;
-                return missing;
+        // Hash can be the same for the other data or alignment
+        if (limit < 3) continue;
+        pos = replace_head(&heads3[hash_bytes(data + i, 3, alignment)], i);
+        if (pos >= 0 && i - pos <= farReach && !((i - pos) & (align - 1))) {
+            int length = match_length(data + pos, data + i, niceLimit);
+            if (length >= 3 && length > best) {
+                best = length;
+                matches.list[count++] = (struct Match) { best, i - pos };
             }
         }
 
-        if (found.length) {
-            best[reach] = found;
-        } else {
-            pending[missing++] = reach;
+        if (limit < 4) continue;
+        pos = replace_head(&heads4[hash_bytes(data + i, 4, alignment)], i);
+        int enough = min_int(limit, NICE_LENGTH + 1);
+        int *ends[2] = { &sons[i][0], &sons[i][1] }; // where to add the next lower and higher position
+        int lengths[2] = { 0, 0 };                   // everything that is left in the tree has at least the lowest of them
+        int depth = 0;
+        while (pos >= 0 && i - pos <= farReach && depth++ < MAX_DEPTH) {
+            int length = min_int(lengths[0], lengths[1]);
+            length += match_length(data + pos + length, data + i + length, enough - length);
+            if (length > best && !((i - pos) & (align - 1))) {
+                best = length;
+                int fullLength = length;
+                if (length > NICE_LENGTH) {
+                    bool isContinued = previous.length > NICE_LENGTH + 1 && previous.offset == i - pos;
+                    fullLength = isContinued ? previous.length - 1 : match_length(data + pos, data + i, limit);
+                }
+                last = (struct Match) { fullLength, i - pos };
+                matches.list[count++] = last;
+            }
+            if (length >= enough) break;
+            int side = data[pos + length] > data[i + length];
+            *ends[side] = pos;
+            ends[side] = &sons[pos][!side];
+            lengths[side] = length;
+            pos = *ends[side];
         }
+        // Position with the same data is replaced by the new one, others are too old
+        bool isReplaced = pos >= 0 && i - pos <= farReach && depth <= MAX_DEPTH && best >= enough;
+        *ends[0] = isReplaced ? sons[pos][0] : -1;
+        *ends[1] = isReplaced ? sons[pos][1] : -1;
     }
-    return missing;
-}
+    // Parser also looks for matches after the last byte
+    matches.starts[size] = count;
+    matches.starts[size + 1] = count;
 
-// Finds the longest and then the closest match for each position with offsets that are multiples of
-// '1 << offsetShift'. Chains go from the longest to the shortest prefix. Only reaches without a match look at the next
-// chain, which has much more positions
-static struct Matches *find_matches(const struct Buffer *src, int offsetShift) {
-    const uint8_t *data = src->data;
-    int size = src->size;
-    struct Search search = create_search(src, offsetShift);
-    struct Matches *matches = allocate_matches(size);
-    struct Chain chain8 = create_chain(src, 8, NICE_LENGTH + 1, search.align);
-    struct Chain chain4 = create_chain(src, 4, 7, search.align);
-    struct List list3 = create_list(size);
-    push_positions(src, &list3, 3, search.align, 0, size);
-    uint16_t *pairs = allocate((0x10000 << offsetShift) * sizeof(*pairs));
-
-    struct Match best[REACH_COUNT] = { { 0, 0 } };
-    for (int i = 0; i + 2 <= size; i++) {
-        int limit = size - i;
-        if (limit > 8 + PREFETCH_DISTANCE) {
-            __builtin_prefetch(&chain8.entries[chain8.indices[i + PREFETCH_DISTANCE] - 1]);
-            __builtin_prefetch(&chain4.entries[chain4.indices[i + PREFETCH_DISTANCE] - 1]);
-        }
-
-        struct Match last[REACH_COUNT];
-        memcpy(last, best, sizeof(last));
-        enum Reach pending[REACH_COUNT];
-        int pendingCount = continue_matches(best, pending);
-
-        // Size of the prefix is a constant for each chain, this way comparisons are inlined
-        if (pendingCount && limit >= 8) pendingCount = search_chain(&search, &chain8, 8, i, best, last, pending, pendingCount);
-        if (pendingCount && limit >= 4) pendingCount = search_chain(&search, &chain4, 4, i, best, last, pending, pendingCount);
-        if (pendingCount && limit >= 3) search_list(&search, &list3, 3, 3, MAX_DEPTH, i, best, pending, pendingCount);
-        match_pair(&search, find_pair(pairs, data, i, offsetShift), i, best);
-        memcpy(matches[i].reaches, best, sizeof(best));
-    }
-
-    free_chain(&chain8);
-    free_chain(&chain4);
-    free_list(&list3);
-    free(pairs);
+    free(heads2);
+    free(heads3);
+    free(heads4);
+    free(sons);
     return matches;
 }
 
-// Less precise and only for the positions from the samples, others are left uninitialized
-static struct Matches *find_sample_matches(const struct Buffer *src, int offsetShift) {
-    const uint8_t *data = src->data;
-    int size = src->size;
-    struct Search search = create_search(src, offsetShift);
-    struct Matches *matches = allocate_matches(size);
-    struct List list4 = create_list(size);
-    struct List list3 = create_list(size);
-    uint16_t *pairs = allocate((0x10000 << offsetShift) * sizeof(*pairs));
-
-    int start = 0;
-    while (start < size) {
-        struct Range sample = next_sample(start, size);
-        // Only remember the positions before the sample
-        push_positions(src, &list4, 4, search.align, start, sample.start);
-        push_positions(src, &list3, 3, search.align, start, sample.start);
-        int pairsEnd = min_int(sample.start, size - 1);
-        for (int i = max_int(start, sample.start - search.limits[REACH_NEAR]); i < pairsEnd; i++) {
-            *find_pair(pairs, data, i, offsetShift) = i;
-        }
-
-        struct Match best[REACH_COUNT] = { { 0, 0 } };
-        for (int i = sample.start; i < sample.end && i + 2 <= size; i++) {
-            enum Reach pending[REACH_COUNT];
-            int pendingCount = continue_matches(best, pending);
-            push_positions(src, &list4, 4, search.align, i, i + 1);
-            push_positions(src, &list3, 3, search.align, i, i + 1);
-            if (pendingCount && i + 4 <= size) pendingCount = search_list(&search, &list4, 4, 7, SAMPLE_DEPTH, i, best, pending, pendingCount);
-            if (pendingCount && i + 3 <= size) search_list(&search, &list3, 3, 3, SAMPLE_DEPTH, i, best, pending, pendingCount);
-            match_pair(&search, find_pair(pairs, data, i, offsetShift), i, best);
-            memcpy(matches[i].reaches, best, sizeof(best));
-        }
-        start = sample.end;
-    }
-
-    free_list(&list4);
-    free_list(&list3);
-    free(pairs);
-    return matches;
+static void free_matches(struct Matches *matches) {
+    free(matches->list);
+    free(matches->starts);
 }
 
 // MARK: Optimal parser
@@ -891,9 +674,6 @@ static inline struct Parsed parse_paths(const struct Buffer *src, const struct M
             limit = min_int(limit, literalPaths.nodes[0].price + PRICE_SLACK);
         }
 
-        struct Match near = clip_match(&matches[start + i].reaches[REACH_NEAR], size - i);
-        struct Match cached = clip_match(&matches[start + i].reaches[REACH_CACHED], size - i);
-        struct Match far = clip_match(&matches[start + i].reaches[REACH_FAR], size - i);
         // Cheapest prices of the other state. If it is cheaper, new matches from this one almost never win
         int literalsPrice = literalPaths.nodes[0].price;
         const int otherPrices[STATE_COUNT] = {
@@ -915,9 +695,13 @@ static inline struct Parsed parse_paths(const struct Buffer *src, const struct M
                     lastRepeatLength = repeat_length(src, start + i, end, repeat);
                 }
                 if (path == 0 && node->price < otherPrices[state]) {
-                    relax_matches(&parser, pathCount, i, state, node, path, MATCH_NEAR, near.offset, 0, near.length);
-                    relax_matches(&parser, pathCount, i, state, node, path, MATCH_FAR, cached.offset, covered_length(&near), cached.length);
-                    relax_matches(&parser, pathCount, i, state, node, path, MATCH_FAR, far.offset, covered_length(&cached), far.length);
+                    int covered = 0;
+                    for (int m = matches->starts[start + i]; m < matches->starts[start + i + 1]; m++) {
+                        struct Match match = clip_match(&matches->list[m], size - i);
+                        enum MatchKind kind = match.offset <= NEAR_REACH << offsetShift ? MATCH_NEAR : MATCH_FAR;
+                        relax_matches(&parser, pathCount, i, state, node, path, kind, match.offset, covered, match.length);
+                        covered = covered_length(&match);
+                    }
                 }
                 relax_matches(&parser, pathCount, i, state, node, path, MATCH_REPEAT, repeat, 0, lastRepeatLength);
             }
@@ -1117,19 +901,19 @@ static void verify(const struct Buffer *src, const struct Buffer *packed) {
 
 // Only keeps the cheapest path. Its price is higher, but it is good enough to compare the offset shifts
 static int64_t sampled_price(const struct Buffer *src, int offsetShift) {
-    struct Matches *matches = find_sample_matches(src, offsetShift);
+    struct Matches matches = find_matches(src, offsetShift);
     int64_t price = 0;
     int start = 0;
     while (start < src->size) {
         struct Range sample = next_sample(start, src->size);
         if (sample.start < sample.end) {
-            struct Parsed parsed = parse_paths(src, matches, offsetShift, sample.start, sample.end, 1);
+            struct Parsed parsed = parse_paths(src, &matches, offsetShift, sample.start, sample.end, 1);
             price += parsed_price(&parsed, sample.end - sample.start);
             free(parsed.positions);
         }
         start = sample.end;
     }
-    free(matches);
+    free_matches(&matches);
     return price;
 }
 
@@ -1154,11 +938,11 @@ static struct Buffer compress(const struct Buffer *src) {
         }
     }
 
-    struct Matches *matches = find_matches(src, bestShift);
-    struct Parsed parsed = parse_paths(src, matches, bestShift, 0, src->size, PATH_COUNT);
+    struct Matches matches = find_matches(src, bestShift);
+    struct Parsed parsed = parse_paths(src, &matches, bestShift, 0, src->size, PATH_COUNT);
     struct Buffer packed = encode(src, bestShift, &parsed);
     free(parsed.positions);
-    free(matches);
+    free_matches(&matches);
 
     verify(src, &packed);
     return packed;
