@@ -210,8 +210,8 @@ static inline int replace_head(int *head, int pos) {
 }
 
 // Finds the closest match for each length with offsets that are multiples of '1 << offsetShift'.
-// Matches of 2 and 3 bytes only look at the last position with the same bytes. Longer ones are in the binary trees, one
-// for each hash of 4 bytes. Position is always above the older ones and the data after it is sorted: lower on the left
+// Matches of 2 bytes only look at the last position with the same bytes. Longer ones are in the binary trees, one for
+// each hash of 3 bytes. Position is always above the older ones and the data after it is sorted: lower on the left
 // and higher on the right. Search for a new position splits the tree in two, and they become its left and right sons
 static struct Matches find_matches(const struct Buffer *src, int offsetShift) {
     const uint8_t *data = src->data;
@@ -221,7 +221,6 @@ static struct Matches find_matches(const struct Buffer *src, int offsetShift) {
     int farReach = FAR_REACH << offsetShift;
     int *heads2 = create_heads(0x10000 << offsetShift);
     int *heads3 = create_heads(1 << HASH_BITS);
-    int *heads4 = create_heads(1 << HASH_BITS);
     int (*sons)[2] = allocate_raw((size + 1) * sizeof(*sons));
 
     int count = 0;
@@ -254,19 +253,8 @@ static struct Matches find_matches(const struct Buffer *src, int offsetShift) {
             matches.list[count++] = (struct Match) { best, i - pos };
         }
 
-        // Hash can be the same for the other data or alignment
         if (limit < 3) continue;
         pos = replace_head(&heads3[hash_bytes(data + i, 3, alignment)], i);
-        if (pos >= 0 && i - pos <= farReach && !((i - pos) & (align - 1))) {
-            int length = match_length(data + pos, data + i, niceLimit);
-            if (length >= 3 && length > best) {
-                best = length;
-                matches.list[count++] = (struct Match) { best, i - pos };
-            }
-        }
-
-        if (limit < 4) continue;
-        pos = replace_head(&heads4[hash_bytes(data + i, 4, alignment)], i);
         int enough = min_int(limit, NICE_LENGTH + 1);
         int *ends[2] = { &sons[i][0], &sons[i][1] }; // where to add the next lower and higher position
         int lengths[2] = { 0, 0 };                   // everything that is left in the tree has at least the lowest of them
@@ -274,6 +262,7 @@ static struct Matches find_matches(const struct Buffer *src, int offsetShift) {
         while (pos >= 0 && i - pos <= farReach && depth++ < MAX_DEPTH) {
             int length = min_int(lengths[0], lengths[1]);
             length += match_length(data + pos + length, data + i + length, enough - length);
+            // Hash can be the same for the other alignment
             if (length > best && !((i - pos) & (align - 1))) {
                 best = length;
                 int fullLength = length;
@@ -302,7 +291,6 @@ static struct Matches find_matches(const struct Buffer *src, int offsetShift) {
 
     free(heads2);
     free(heads3);
-    free(heads4);
     free(sons);
     return matches;
 }
