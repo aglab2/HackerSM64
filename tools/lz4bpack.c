@@ -37,23 +37,18 @@
 #include <malloc.h>
 #endif
 
+#include "esa_matchfinder.h"
+
 #define HEADER_SIZE 16
 #define LITERALS_EX_MIN 8
 #define NEAR_REACH 0xFF
 #define FAR_REACH 0xFFFF
-
-#define HASH_BITS 16
-// Hashes are read by 8 bytes even if there are less of them
-#define READ_PADDING 8
 
 // Data unpacked recently is still in 8KB data cache
 #define CACHED_REACH (0x2000 - 0x40)
 
 // Matches longer than this are always taken in full
 #define NICE_LENGTH 128
-
-// Match finder gives up after this many positions in the tree. 32 makes data 0.02% larger and is not faster
-#define MAX_DEPTH 254
 
 // Cheapest paths that are kept for each state of the parser, all with different offsets for the repeat matches.
 // Path that is not the cheapest one yet can win later if its offsets are used again. Only the cheapest one starts
@@ -144,27 +139,13 @@ static int varint_size(int value) {
 
 // MARK: Match finder
 
-// Matches for each position from 'starts[pos]' to 'starts[pos + 1]', from the shortest to the longest.
+// Matches for each position from 'starts[pos]' to 'ends[pos]', from the shortest to the longest.
 // Each one is the closest for its length, so offsets only grow too
 struct Matches {
     struct Match *list;
     int *starts;
+    int *ends;
 };
-
-static uint32_t hash_bytes(const uint8_t *data, int bytes, int alignment) {
-    // Aligned matches always have the same low bits of the position
-    uint64_t value;
-    memcpy(&value, data, 8);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    value <<= 64 - 8 * bytes;
-    value >>= 64 - 8 * bytes;
-#else
-    value >>= 64 - 8 * bytes;
-#endif
-    uint64_t hash = ((alignment + 1) ^ value) * 0x9E3779B97F4A7C15ull;
-    hash ^= hash >> 32;
-    return hash * 0x9E3779B97F4A7C15ull >> (64 - HASH_BITS);
-}
 
 static int match_length(const uint8_t *a, const uint8_t *b, int limit) {
     int length = 0;
@@ -197,107 +178,88 @@ static struct Range next_sample(int pos, int size) {
     return (struct Range) { min_int(end - SAMPLE_SIZE, size), min_int(end, size) };
 }
 
-static int *create_heads(int count) {
-    int *heads = allocate_raw(count * sizeof(*heads));
-    memset(heads, -1, count * sizeof(*heads));
-    return heads;
-}
-
-static inline int replace_head(int *head, int pos) {
-    int previous = *head;
-    *head = pos;
-    return previous;
+// Suffix array is sorted once and then used for all offset shifts. Match finder never returns matches with its first
+// position, so there is an extra byte before the data
+static void *create_finder(const struct Buffer *src) {
+    uint8_t *block = allocate_raw(src->size + 1);
+    block[0] = 0;
+    memcpy(block + 1, src->data, src->size);
+    void *finder = esa_matchfinder_create(src->size + 1, 2, NICE_LENGTH + 1);
+    if (!finder) fail("cannot create match finder");
+    if (esa_matchfinder_parse(finder, block, src->size + 1)) fail("cannot sort the data");
+    free(block);
+    return finder;
 }
 
 // Finds the closest match for each length with offsets that are multiples of '1 << offsetShift'.
-// Matches of 2 bytes only look at the last position with the same bytes. Longer ones are in the binary trees, one for
-// each hash of 3 bytes. Position is always above the older ones and the data after it is sorted: lower on the left
-// and higher on the right. Search for a new position splits the tree in two, and they become its left and right sons
-static struct Matches find_matches(const struct Buffer *src, int offsetShift) {
+// Positions with the same alignment are searched together and all of the others are skipped, so they are never found.
+// If 'isSampled' is set, there are only matches for the positions in the samples
+static struct Matches find_matches(const struct Buffer *src, void *finder, int offsetShift, bool isSampled) {
     const uint8_t *data = src->data;
     int size = src->size;
     int align = 1 << offsetShift;
     int nearReach = NEAR_REACH << offsetShift;
     int farReach = FAR_REACH << offsetShift;
-    int *heads2 = create_heads(0x10000 << offsetShift);
-    int *heads3 = create_heads(1 << HASH_BITS);
-    int (*sons)[2] = allocate_raw((size + 1) * sizeof(*sons));
 
     int count = 0;
     int capacity = 4 * size + NICE_LENGTH + 2;
     struct Matches matches = {
         .list = allocate_raw(capacity * sizeof(*matches.list)),
-        .starts = allocate_raw((size + 2) * sizeof(*matches.starts)),
+        .starts = allocate((size + 1) * sizeof(*matches.starts)),
+        .ends = allocate((size + 1) * sizeof(*matches.ends)), // parser also looks for matches after the last byte
     };
-    // Long match continues from the previous position, otherwise comparing takes forever on repeating data
-    struct Match last = { 0, 0 };
-    for (int i = 0; i < size; i++) {
-        matches.starts[i] = count;
-        if (capacity - count < NICE_LENGTH + 2) {
-            capacity *= 2;
-            matches.list = realloc(matches.list, capacity * sizeof(*matches.list));
-            if (!matches.list) fail("out of memory");
-        }
-        struct Match previous = last;
-        last = (struct Match) { 0, 0 };
+    for (int alignment = 0; alignment < min_int(align, size); alignment++) {
+        if (esa_matchfinder_rewind(finder, 0)) fail("cannot rewind match finder");
+        esa_matchfinder_skip(finder, alignment + 1);
 
-        int limit = size - i;
-        int niceLimit = min_int(limit, NICE_LENGTH);
-        int alignment = i & (align - 1);
-        int best = 1;
-        if (limit < 2) continue;
-        // Only near matches can be that short
-        int pos = replace_head(&heads2[(data[i] << 8 | data[i + 1]) << offsetShift | alignment], i);
-        if (pos >= 0 && i - pos <= nearReach) {
-            best = match_length(data + pos, data + i, niceLimit);
-            matches.list[count++] = (struct Match) { best, i - pos };
-        }
-
-        if (limit < 3) continue;
-        pos = replace_head(&heads3[hash_bytes(data + i, 3, alignment)], i);
-        int enough = min_int(limit, NICE_LENGTH + 1);
-        int *ends[2] = { &sons[i][0], &sons[i][1] }; // where to add the next lower and higher position
-        int lengths[2] = { 0, 0 };                   // everything that is left in the tree has at least the lowest of them
-        int depth = 0;
-        while (pos >= 0 && i - pos <= farReach && depth++ < MAX_DEPTH) {
-            int length = min_int(lengths[0], lengths[1]);
-            length += match_length(data + pos + length, data + i + length, enough - length);
-            // Hash can be the same for the other alignment
-            if (length > best && !((i - pos) & (align - 1))) {
-                best = length;
-                int fullLength = length;
-                if (length > NICE_LENGTH) {
-                    bool isContinued = previous.length > NICE_LENGTH + 1 && previous.offset == i - pos;
-                    fullLength = isContinued ? previous.length - 1 : match_length(data + pos, data + i, limit);
-                }
-                last = (struct Match) { fullLength, i - pos };
-                matches.list[count++] = last;
+        struct Range sample = { 0, isSampled ? 0 : size };
+        // Long match continues from the previous position, otherwise comparing takes forever on repeating data
+        struct Match last = { 0, 0 };
+        for (int i = alignment; i < size; i += align) {
+            if (i > alignment && align > 1) esa_matchfinder_skip(finder, align - 1);
+            while (i >= sample.end) sample = next_sample(sample.end, size);
+            if (i < sample.start) {
+                int skipped = align == 1 ? sample.start - i : 1;
+                esa_matchfinder_advance(finder, skipped);
+                i += skipped - 1;
+                last.length = 0;
+                continue;
             }
-            if (length >= enough) break;
-            int side = data[pos + length] > data[i + length];
-            *ends[side] = pos;
-            ends[side] = &sons[pos][!side];
-            lengths[side] = length;
-            pos = *ends[side];
-        }
-        // Position with the same data is replaced by the new one, others are too old
-        bool isReplaced = pos >= 0 && i - pos <= farReach && depth <= MAX_DEPTH && best >= enough;
-        *ends[0] = isReplaced ? sons[pos][0] : -1;
-        *ends[1] = isReplaced ? sons[pos][1] : -1;
-    }
-    // Parser also looks for matches after the last byte
-    matches.starts[size] = count;
-    matches.starts[size + 1] = count;
 
-    free(heads2);
-    free(heads3);
-    free(sons);
+            if (capacity - count < NICE_LENGTH + 2) {
+                capacity *= 2;
+                matches.list = realloc(matches.list, capacity * sizeof(*matches.list));
+                if (!matches.list) fail("out of memory");
+            }
+            struct Match previous = last;
+            last.length = 0;
+
+            // From the longest to the shortest
+            ESA_MATCHFINDER_MATCH found[NICE_LENGTH + 2];
+            const ESA_MATCHFINDER_MATCH *match = esa_matchfinder_find_all_matches_in_window(finder, found, farReach + 1);
+            matches.starts[i] = count;
+            while (match-- > found) {
+                int offset = i + 1 - match->offset;
+                int length = match->length;
+                // Only near matches can be that short
+                if (length < 3 && offset > nearReach) continue;
+                if (length > NICE_LENGTH) {
+                    bool isContinued = previous.length > NICE_LENGTH + align && previous.offset == offset;
+                    length = isContinued ? previous.length - align : match_length(data + i - offset, data + i, size - i);
+                    last = (struct Match) { length, offset };
+                }
+                matches.list[count++] = (struct Match) { length, offset };
+            }
+            matches.ends[i] = count;
+        }
+    }
     return matches;
 }
 
 static void free_matches(struct Matches *matches) {
     free(matches->list);
     free(matches->starts);
+    free(matches->ends);
 }
 
 // MARK: Optimal parser
@@ -684,7 +646,7 @@ static inline struct Parsed parse_paths(const struct Buffer *src, const struct M
                 }
                 if (path == 0 && node->price < otherPrices[state]) {
                     int covered = 0;
-                    for (int m = matches->starts[start + i]; m < matches->starts[start + i + 1]; m++) {
+                    for (int m = matches->starts[start + i]; m < matches->ends[start + i]; m++) {
                         struct Match match = clip_match(&matches->list[m], size - i);
                         enum MatchKind kind = match.offset <= NEAR_REACH << offsetShift ? MATCH_NEAR : MATCH_FAR;
                         relax_matches(&parser, pathCount, i, state, node, path, kind, match.offset, covered, match.length);
@@ -888,8 +850,8 @@ static void verify(const struct Buffer *src, const struct Buffer *packed) {
 // MARK: Tool
 
 // Only keeps the cheapest path. Its price is higher, but it is good enough to compare the offset shifts
-static int64_t sampled_price(const struct Buffer *src, int offsetShift) {
-    struct Matches matches = find_matches(src, offsetShift);
+static int64_t sampled_price(const struct Buffer *src, void *finder, int offsetShift) {
+    struct Matches matches = find_matches(src, finder, offsetShift, true);
     int64_t price = 0;
     int start = 0;
     while (start < src->size) {
@@ -916,17 +878,19 @@ static struct Buffer compress(const struct Buffer *src) {
     init_insert_sources();
     init_literal_steps();
 
+    void *finder = create_finder(src);
     int bestShift = 0;
     int64_t bestPrice = INT64_MAX;
     for (int shift = 0; shift < OFFSET_SHIFT_COUNT; shift++) {
-        int64_t price = sampled_price(src, shift);
+        int64_t price = sampled_price(src, finder, shift);
         if (price < bestPrice) {
             bestPrice = price;
             bestShift = shift;
         }
     }
 
-    struct Matches matches = find_matches(src, bestShift);
+    struct Matches matches = find_matches(src, finder, bestShift, false);
+    esa_matchfinder_destroy(finder);
     struct Parsed parsed = parse_paths(src, &matches, bestShift, 0, src->size, PATH_COUNT);
     struct Buffer packed = encode(src, bestShift, &parsed);
     free(parsed.positions);
@@ -943,7 +907,7 @@ static struct Buffer read_file(const char *path) {
     int size = ftell(file);
     fseek(file, 0, SEEK_SET);
 
-    struct Buffer buffer = { allocate(size + READ_PADDING), size };
+    struct Buffer buffer = { allocate(size + 1), size };
     if (size && fread(buffer.data, size, 1, file) != 1) fail("cannot read input file");
     fclose(file);
     return buffer;

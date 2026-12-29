@@ -36,7 +36,7 @@ filesizer_SOURCES	:= filesizer.c
 lz4tpack_SOURCES	:= lz4tpack.c
 lz4tpack_CFLAGS  := -DLZ4T -flto -O3 -fwhole-program
 
-lz4bpack_SOURCES	:= lz4bpack.c
+lz4bpack_SOURCES	:= lz4bpack.c esa_matchfinder.c libsais.c
 lz4bpack_CFLAGS  := -O3
 
 deflatepack_SOURCES	:= deflatepack.c libdeflate/deflate_compress.c libdeflate/utils.c
