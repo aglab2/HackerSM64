@@ -402,6 +402,11 @@ static void esa_matchfinder_free_aligned(void * aligned_address)
     }
 }
 
+static size_t esa_matchfinder_storage_size(int32_t max_block_size)
+{
+    return (2 * ESA_MF_STORAGE_PADDING + 3 * (size_t)max_block_size) * sizeof(int32_t);
+}
+
 #define ESA_MF_CAT_(_a, _b)             _a##_b
 #define ESA_MF_CAT(_a, _b)              ESA_MF_CAT_(_a, _b)
 #define ESA_MF_INSTANCE(_name)          ESA_MF_CAT(_name, ESA_MF_TEMPLATE_BITS)
@@ -529,6 +534,13 @@ void * esa_matchfinder_create_omp(int32_t max_block_size, int32_t min_match_leng
 void esa_matchfinder_destroy(void * mf)
 {
     if (mf != NULL) { ESA_MF_SELECT_VOID(mf, esa_matchfinder_destroy_, (mf)) }
+}
+
+void * esa_matchfinder_copy(const void * mf)
+{
+    if (mf == NULL) { return NULL; }
+
+    ESA_MF_SELECT(mf, esa_matchfinder_copy_, (mf))
 }
 
 int32_t esa_matchfinder_parse(void * mf, const uint8_t * block, int32_t block_size)
@@ -1115,7 +1127,7 @@ static ESA_MF_CONTEXT * esa_matchfinder_alloc_ctx(int32_t max_block_size, int32_
     if ((size_t)max_block_size > ((size_t)PTRDIFF_MAX / sizeof(int32_t) - 3 * ESA_MF_STORAGE_PADDING) / 3) { return NULL; }
 
     ESA_MF_CONTEXT *    matchfinder_ctx     = (ESA_MF_CONTEXT *)esa_matchfinder_alloc_aligned(sizeof(ESA_MF_CONTEXT), ESA_MF_STORAGE_PADDING);
-    int32_t *           esa_storage         = (int32_t *)esa_matchfinder_alloc_aligned((2 * ESA_MF_STORAGE_PADDING + 3 * (size_t)max_block_size) * sizeof(int32_t), ESA_MF_STORAGE_PADDING);
+    int32_t *           esa_storage         = (int32_t *)esa_matchfinder_alloc_aligned(esa_matchfinder_storage_size(max_block_size), ESA_MF_STORAGE_PADDING);
 
 #if defined(ESA_MATCHFINDER_OPENMP) && defined(LIBSAIS_OPENMP)
     void *              libsais_ctx         = libsais_create_ctx_omp(num_threads);
@@ -2639,6 +2651,28 @@ static ptrdiff_t esa_matchfinder_build_interval_tree_omp
 ESA_MF_ENTRY void ESA_MF_INSTANCE(esa_matchfinder_destroy_)(void * mf)
 {
     esa_matchfinder_free_ctx((ESA_MF_CONTEXT *)mf);
+}
+
+ESA_MF_ENTRY void * ESA_MF_INSTANCE(esa_matchfinder_copy_)(const void * mf)
+{
+    const ESA_MF_CONTEXT *  source  = (const ESA_MF_CONTEXT *)mf;
+    ESA_MF_CONTEXT *        copy    = esa_matchfinder_alloc_ctx(source->max_block_size, source->min_match_length, source->max_match_length, source->num_threads, source->method_set);
+
+    if (copy != NULL)
+    {
+        /* Everything is the same, except for the memory that each match-finder owns */
+        const ESA_MF_CONTEXT owned = *copy;
+
+        *copy                   = *source;
+        copy->esa_storage       = owned.esa_storage;
+        copy->libsais_ctx       = owned.libsais_ctx;
+        copy->sa_parent_link    = owned.sa_parent_link;
+        copy->plcp_leaf_link    = owned.plcp_leaf_link;
+
+        memcpy(copy->esa_storage, source->esa_storage, esa_matchfinder_storage_size(source->max_block_size));
+    }
+
+    return (void *)copy;
 }
 
 ESA_MF_ENTRY int32_t ESA_MF_INSTANCE(esa_matchfinder_parse_)(void * mf, const uint8_t * block, int32_t block_size)

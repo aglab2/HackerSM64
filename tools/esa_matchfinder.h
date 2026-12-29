@@ -86,6 +86,14 @@ extern "C" {
     void esa_matchfinder_destroy(void * mf);
 
     /**
+    * Creates an independent copy of the match-finder: same parsed block, same position. It is much faster than parsing the block again.
+    * This function is not in the original library, it was added for lz4bpack.
+    * @param mf The enhanced suffix array (ESA) based match-finder.
+    * @return The copy, it has to be destroyed separately, NULL otherwise.
+    */
+    void * esa_matchfinder_copy(const void * mf);
+
+    /**
     * Parses the input block by building enhanced suffix array (ESA) to speed up subsequent match-finding operations.
     * @param mf The enhanced suffix array (ESA) based match-finder.
     * @param block The input block to parse.

@@ -41,6 +41,7 @@
 
 #define HEADER_SIZE 16
 #define END_TOKEN_SIZE 16 // more than enough, it is a token with varint and offset
+#define MIN_LENGTH 2     // shortest match to look for
 #define MAX_LENGTH 1024  // longer matches are split, this is the limit of the match finder
 #define NICE_LENGTH 128  // shorter lengths are not tried for matches longer than this
 #define OFFSET_SHIFT_COUNT 4
@@ -305,9 +306,11 @@ int main(int argc, char *argv[]) {
 
     // Largest shift needs the most finders, the others only use some of them
     void *finders[MAX_ALIGN];
-    for (int i = 0; i < MAX_ALIGN; i++) {
-        finders[i] = esa_matchfinder_create(size + 1, 2, MAX_LENGTH);
-        if (!finders[i] || esa_matchfinder_parse(finders[i], block, size + 1)) return fprintf(stderr, "match finder failed\n"), 1;
+    finders[0] = esa_matchfinder_create(size + 1, MIN_LENGTH, MAX_LENGTH);
+    if (!finders[0] || esa_matchfinder_parse(finders[0], block, size + 1)) return fprintf(stderr, "match finder failed\n"), 1;
+    for (int i = 1; i < MAX_ALIGN; i++) {
+        finders[i] = esa_matchfinder_copy(finders[0]); // all of them have the same data, so it is parsed only once
+        if (!finders[i]) return fprintf(stderr, "out of memory\n"), 1;
     }
 
     // Offsets are multiples of '1 << shift'. Take the cheapest shift and only then parse the whole file
