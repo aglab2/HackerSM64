@@ -27,8 +27,9 @@
  * Data is valid for 16 bytes after the address from 'dma_async_ctx_read', which is enough for any token with
  * up to 8 literals and the varint after them. Tokens without varint never unpack to less than their own size, and
  * lines are created every 32 bytes of the output, so up to 32 more bytes are read between the checks.
+ * Long literals also copy 8 bytes after the varint before their first check.
  */
-#define DMA_MARGIN  32
+#define DMA_MARGIN  (32 + 8)
 
 /*
  * Lines are created in pairs without checking for the end of the output, so up to 32 bytes after the output
@@ -369,26 +370,26 @@ lz4b_unpack_fast:
     beqz len, .Lcopy_lit_end
      move v0_st, inbuf
     addu inbuf, len
-.Lcopy_lit:                                     # DMA and lines are checked once per 2 copies
-    subu $t0, v0_st, dma_ptr
+.Lcopy_lit:                                     # DMA and lines are checked once per 2 copies, first one is already safe
+    ldl $t0, 0(v0_st)
+    ldr $t0, 7(v0_st)
+    addiu len, -8
+    sdl $t0, 0(outbuf)
+    addiu outbuf, 8
+    blez len, .Lcopy_lit_end
+     sdr $t0, -1(outbuf)
+    subu $t0, v0_st, dma_ptr                    # v0_st is 8 bytes behind, see DMA_MARGIN
     bgezal $t0, .Ldma_wait
      subu $t2, outbuf, next_line
     bgezal $t2, .Lcreate_lines
-     ldl $t0, 0(v0_st)
-    ldr $t0, 7(v0_st)
+     ldl $t0, 8(v0_st)
+    ldr $t0, 15(v0_st)
     addiu len, -8
     sdl $t0, 0(outbuf)
     addiu v0_st, 16
     sdr $t0, 7(outbuf)
-    blez len, .Lcopy_lit_end
-     addiu outbuf, 8
-    ldl $t0, -8(v0_st)
-    ldr $t0, -1(v0_st)
-    addiu len, -8
-    sdl $t0, 0(outbuf)
-    addiu outbuf, 8
     bgtz len, .Lcopy_lit
-     sdr $t0, -1(outbuf)
+     addiu outbuf, 8
 .Lcopy_lit_end:
     addu outbuf, len
     subu $t0, inbuf, dma_ptr
