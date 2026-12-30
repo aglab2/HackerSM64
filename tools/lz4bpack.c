@@ -19,8 +19,9 @@
  * Then goes:
  *   offset   - x << offsetShift, 1 byte for near and 2 bytes for far. Far x=0 is the end of the stream,
  *              it goes after the literals of this token are copied
+ *   literals - all of them if LLL is not 0, first 8 otherwise
  *   varint   - 'literals length - 8', only if LLL is 0
- *   literals
+ *   literals - the rest of them, only if LLL is 0
  *   varint   - rest of the match length, only if all bits of M are set
  * Match length is M + 2 for near, M + 3 for far, M + 1 for repeat with literals and M + 2 for repeat without them.
  * Varint is 7 bits per byte starting from the lowest, highest bit is set if there are more bytes.
@@ -51,7 +52,7 @@
 #define SAMPLE_PERIOD 0x1000
 #define SAMPLE_MIN_SIZE 0x4000 // smaller files are parsed whole
 
-#define LITERALS_EX_MIN 8 // this many literals and more need a varint
+#define LITERALS_EX_MIN 8 // this many literals and more need a varint, it goes after the first LITERALS_EX_MIN of them
 #define LITERALS_BITS 3   // of the token, after them goes the length of the match
 #define NEAR_REACH 0xFF   // offsets that fit in 1 byte...
 #define FAR_REACH 0xFFFF  // ...and in 2 bytes
@@ -70,7 +71,7 @@ enum { NEAR, REPEAT, FAR };
 #define PRICE_BITS(bits) ((bits) * 16)
 #define PRICE_BYTES(bytes) PRICE_BITS(8 * (bytes))
 #define PRICE_CYCLES(cycles) ((cycles) * CYCLE_PRICE)
-#define CYCLES_LONG_LITERALS 17     // literals with varint...
+#define CYCLES_LONG_LITERALS 16     // literals with varint...
 #define CYCLES_LITERALS_COPY 10     // ...and each 8 bytes of them
 #define CYCLES_LONG_COPY 9          // each 8 bytes if match is longer than 8
 #define CYCLES_FILL 22              // offsets 1, 2 and 4 if the match overlaps itself...
@@ -84,7 +85,7 @@ enum { NEAR, REPEAT, FAR };
 // [has literals][kind of the match], 'cycles' are for the whole token with up to 7 literals and a match up to 8 bytes
 static const struct { int token, minLength, maxCode, cycles; } types[2][3] = {
     { [NEAR] = { 0xC0, 2, 31, 24 }, [REPEAT] = { 0xF0, 2, 15, 28 }, [FAR] = { 0xE0, 3, 15, 31 } },
-    { [NEAR] = { 0x00, 2, 7, 29 }, [REPEAT] = { 0x40, 1, 7, 28 }, [FAR] = { 0x80, 3, 7, 36 } },
+    { [NEAR] = { 0x00, 2, 7, 28 }, [REPEAT] = { 0x40, 1, 7, 27 }, [FAR] = { 0x80, 3, 7, 35 } },
 };
 
 // The last token on the path: literals from 'start' and then a match
@@ -255,9 +256,13 @@ static uint8_t *put_token(uint8_t *out, const uint8_t *data, const struct Step *
     *out++ = types[hasLiterals][step->kind].token | token;
     if (step->kind == FAR) *out++ = offset >> 8;
     if (step->kind != REPEAT) *out++ = offset;
-    if (step->literals >= LITERALS_EX_MIN) out = put_varint(out, step->literals - LITERALS_EX_MIN);
-    memcpy(out, data + step->start, step->literals);
-    out += step->literals;
+    int first = min_int(step->literals, LITERALS_EX_MIN);
+    int rest = step->literals - first;
+    memcpy(out, data + step->start, first);
+    out += first;
+    if (step->literals >= LITERALS_EX_MIN) out = put_varint(out, rest);
+    memcpy(out, data + step->start + first, rest);
+    out += rest;
     if (code >= maxCode) out = put_varint(out, code - maxCode);
     return out;
 }

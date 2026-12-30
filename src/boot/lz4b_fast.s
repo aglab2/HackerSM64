@@ -16,15 +16,17 @@
 #define const_7     $a3     /* constant, restored in .Ldma_wait */
 #define const_15    $v1     /* same */
 
+#define FIRST_LITERALS 8    /* copied by the token handlers, long literals have the varint after them */
+
 #define DMA_CTX     0x10
 #define SAVED_RA    0x3C
 #define SAVED_PREV  0x40
 #define SAVED_RA2   0x44
 
 /*
- * Data is valid for 16 bytes after the address from 'dma_async_ctx_read', which is enough for any token without
- * its literals or with short ones. Tokens without varint never unpack to less than their own size, and lines are
- * created every 32 bytes of the output, so up to 32 more bytes are read between the checks.
+ * Data is valid for 16 bytes after the address from 'dma_async_ctx_read', which is enough for any token with
+ * up to 8 literals and the varint after them. Tokens without varint never unpack to less than their own size, and
+ * lines are created every 32 bytes of the output, so up to 32 more bytes are read between the checks.
  */
 #define DMA_MARGIN  32
 
@@ -165,66 +167,68 @@ lz4b_unpack_fast:
 # Handlers for the highest 3 bits of the token. Each one but the last has to fit in 8 instructions, .org fails to
 # assemble if it does not. Tokens with literals have 2 of them, because the third bit is a part of MMM.
 # 'match_len' still has the type of the token above MMM: it is M, M + 8 or M - 16.
+# First 8 literals are at the same place for any length, so they are copied before checking it. Handlers with literals
+# end with a branch that has the first instruction of the next handler in its delay slot, it must only change $t1.
     .balign 32
 .Ltoken_handlers:
-    beqz len, .Llarge_near                      # 000MMLLL
-     ldl $t1, 2(inbuf)
+    ldl $t1, 2(inbuf)                           # 000MMLLL
     ldr $t1, 9(inbuf)
     addu inbuf, len
     sdl $t1, 0(outbuf)
     sra match_len, token, 3
-    b .Lnear_part
+    bnez len, .Lnear_part
      sdr $t1, 7(outbuf)
+    b .Llarge_near
     .org .Ltoken_handlers + 0x20
-    beqz len, .Llarge_near                      # 001MMLLL
-     ldl $t1, 2(inbuf)
+    ldl $t1, 2(inbuf)                           # 001MMLLL
     ldr $t1, 9(inbuf)
     addu inbuf, len
     sdl $t1, 0(outbuf)
     sra match_len, token, 3
-    b .Lnear_part
+    bnez len, .Lnear_part
      sdr $t1, 7(outbuf)
+    b .Llarge_near
     .org .Ltoken_handlers + 0x40
-    beqz len, .Llarge_literals                  # 010MMLLL
-     ldl $t1, 1(inbuf)
+    ldl $t1, 1(inbuf)                           # 010MMLLL
     ldr $t1, 8(inbuf)
     addu inbuf, len
     sdl $t1, 0(outbuf)
     sra match_len, token, 3
-    b .Lrepeat_part
+    bnez len, .Lrepeat_part
      sdr $t1, 7(outbuf)
+    b .Llarge_literals
     .org .Ltoken_handlers + 0x60
-    beqz len, .Llarge_literals                  # 011MMLLL
-     ldl $t1, 1(inbuf)
+    ldl $t1, 1(inbuf)                           # 011MMLLL
     ldr $t1, 8(inbuf)
     addu inbuf, len
     sdl $t1, 0(outbuf)
     sra match_len, token, 3
-    b .Lrepeat_part
+    bnez len, .Lrepeat_part
      sdr $t1, 7(outbuf)
+    b .Llarge_literals
     .org .Ltoken_handlers + 0x80
-    beqz len, .Llarge_far                       # 100MMLLL
-     ldl $t1, 3(inbuf)
+    ldl $t1, 3(inbuf)                           # 100MMLLL
     ldr $t1, 10(inbuf)
     lbu $t2, 2(inbuf)                           # low byte of the offset
     sdl $t1, 0(outbuf)
     sra match_len, token, 3
-    b .Lfar_part
+    bnez len, .Lfar_part
      sdr $t1, 7(outbuf)
+    b .Llarge_far
     .org .Ltoken_handlers + 0xA0
-    beqz len, .Llarge_far                       # 101MMLLL
-     ldl $t1, 3(inbuf)
+    ldl $t1, 3(inbuf)                           # 101MMLLL
     ldr $t1, 10(inbuf)
     lbu $t2, 2(inbuf)                           # low byte of the offset
     sdl $t1, 0(outbuf)
     sra match_len, token, 3
-    b .Lfar_part
+    bnez len, .Lfar_part
      sdr $t1, 7(outbuf)
+    b .Llarge_far
     .org .Ltoken_handlers + 0xC0
-    addiu inbuf, 2                              # 110MMMMM, token is M - 64
+    sltiu $t1, token, 7 - 64                    # 110MMMMM, token is M - 64
+    addiu inbuf, 2
     move prev_off, match_off
     sllv match_off, $t0, offset_shift
-    sltiu $t1, token, 7 - 64
     bnez $t1, .Lmatch_short
      addiu match_len, token, 64 + 2
     b .Lmatch_check_varint
@@ -348,22 +352,22 @@ lz4b_unpack_fast:
      addu outbuf, match_len
 
 # Offset is saved before the literals are copied, because .Ldma_wait clobbers temporary registers
-.Llarge_far:                                    # inbuf is still at the token
-    lbu $t1, 2(inbuf)
+.Llarge_far:                                    # inbuf is still at the token, first literals are already copied
     addiu inbuf, 1
     sll $t0, 8
-    or $t0, $t1
+    or $t0, $t2
 .Llarge_near:
     move prev_off, match_off
     sllv match_off, $t0, offset_shift
     addiu inbuf, 1
-.Llarge_literals:                               # inbuf is 1 byte before the varint
-    lb len, 1(inbuf)
-    addiu inbuf, 2
+.Llarge_literals:                               # inbuf is 1 byte before the literals, varint is after the first ones
+    lb len, (1 + FIRST_LITERALS)(inbuf)
+    addiu inbuf, 1 + FIRST_LITERALS + 1
     bltzal len, .Lread_large_amount
      andi len, 0x7f
-    move v0_st, inbuf
-    addiu len, 8
+    addiu outbuf, FIRST_LITERALS
+    beqz len, .Lcopy_lit_end
+     move v0_st, inbuf
     addu inbuf, len
 .Lcopy_lit:                                     # DMA and lines are checked once per 2 copies
     subu $t0, v0_st, dma_ptr

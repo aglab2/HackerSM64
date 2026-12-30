@@ -31,6 +31,9 @@ static inline int lz4b_load_varint(const uint8_t* restrict* inbuf)
 // Same values as in the tokens with literals
 enum { MATCH_NEAR, MATCH_REPEAT, MATCH_FAR };
 
+// Copied at once for any token with literals
+#define FIRST_LITERALS 8
+
 // Format is described in tools/lz4bpack.c
 OPTIMIZE_OS void lz4b_unpack_slow(const uint8_t* restrict inbuf, uint8_t* restrict dst, struct DMAAsyncCtx* ctx)
 {
@@ -96,28 +99,32 @@ OPTIMIZE_OS void lz4b_unpack_slow(const uint8_t* restrict inbuf, uint8_t* restri
 
         if (hasLiterals)
         {
+            // First literals are in the same place for any length, varint for the rest goes after them
+            const uint64_t firstData = GET_UNALIGNED8(inbuf);
+            PUT_UNALIGNED8(firstData, dst);
+
             int len = token & 7;
             if (len)
             {
-                const uint64_t data = GET_UNALIGNED8(inbuf);
                 inbuf += len;
-                PUT_UNALIGNED8(data, dst);
                 dst += len;
             }
             else
             {
-                len = 8 + lz4b_load_varint(&inbuf);
+                inbuf += FIRST_LITERALS;
+                dst += FIRST_LITERALS;
+                len = lz4b_load_varint(&inbuf);
                 const uint8_t* copySrc = inbuf;
                 inbuf += len;
-                do
+                while (len > 0)
                 {
                     lz4b_dma_check(copySrc, &dmaLimit, ctx);
                     const uint64_t data = GET_UNALIGNED8(copySrc);
-                    copySrc += 8;
+                    copySrc += sizeof(data);
                     PUT_UNALIGNED8(data, dst);
-                    dst += 8;
-                    len -= 8;
-                } while (len > 0);
+                    dst += sizeof(data);
+                    len -= (int) sizeof(data);
+                }
                 dst += len;
                 lz4b_dma_check(inbuf, &dmaLimit, ctx);
             }
