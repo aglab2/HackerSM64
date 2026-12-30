@@ -168,68 +168,68 @@ lz4b_unpack_fast:
 # Handlers for the highest 3 bits of the token. Each one but the last has to fit in 8 instructions, .org fails to
 # assemble if it does not. Tokens with literals have 2 of them, because the third bit is a part of MMM.
 # 'match_len' still has the type of the token above MMM: it is M, M + 8 or M - 16.
-# First 8 literals are at the same place for any length, so they are copied before checking it. Handlers with literals
-# end with a branch that has the first instruction of the next handler in its delay slot, it must only change $t1.
+# First 8 literals are at the same place for any length, so they are loaded before checking it. Short ones are stored
+# by the handler and '_part' together: 'sdr' does not fit here, and it would stall right after 'sdl' anyway.
     .balign 32
 .Ltoken_handlers:
     ldl $t1, 2(inbuf)                           # 000MMLLL
     ldr $t1, 9(inbuf)
     addu inbuf, len
-    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     bnez len, .Lnear_part
-     sdr $t1, 7(outbuf)
+     sdl $t1, 0(outbuf)
     b .Llarge_near
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x20
     ldl $t1, 2(inbuf)                           # 001MMLLL
     ldr $t1, 9(inbuf)
     addu inbuf, len
-    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     bnez len, .Lnear_part
-     sdr $t1, 7(outbuf)
+     sdl $t1, 0(outbuf)
     b .Llarge_near
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x40
     ldl $t1, 1(inbuf)                           # 010MMLLL
     ldr $t1, 8(inbuf)
     addu inbuf, len
-    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     bnez len, .Lrepeat_part
-     sdr $t1, 7(outbuf)
+     sdl $t1, 0(outbuf)
     b .Llarge_literals
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x60
     ldl $t1, 1(inbuf)                           # 011MMLLL
     ldr $t1, 8(inbuf)
     addu inbuf, len
-    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     bnez len, .Lrepeat_part
-     sdr $t1, 7(outbuf)
+     sdl $t1, 0(outbuf)
     b .Llarge_literals
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x80
     ldl $t1, 3(inbuf)                           # 100MMLLL
     ldr $t1, 10(inbuf)
     lbu $t2, 2(inbuf)                           # low byte of the offset
-    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     bnez len, .Lfar_part
-     sdr $t1, 7(outbuf)
+     sdl $t1, 0(outbuf)
     b .Llarge_far
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0xA0
     ldl $t1, 3(inbuf)                           # 101MMLLL
     ldr $t1, 10(inbuf)
     lbu $t2, 2(inbuf)                           # low byte of the offset
-    sdl $t1, 0(outbuf)
     sra match_len, token, 3
     bnez len, .Lfar_part
-     sdr $t1, 7(outbuf)
+     sdl $t1, 0(outbuf)
     b .Llarge_far
+     sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0xC0
-    sltiu $t1, token, 7 - 64                    # 110MMMMM, token is M - 64
-    addiu inbuf, 2
+    addiu inbuf, 2                              # 110MMMMM, token is M - 64
     move prev_off, match_off
     sllv match_off, $t0, offset_shift
+    sltiu $t1, token, 7 - 64
     bnez $t1, .Lmatch_short
      addiu match_len, token, 64 + 2
     b .Lmatch_check_varint
@@ -253,8 +253,9 @@ lz4b_unpack_fast:
 # Rest of the tokens with literals. inbuf is behind by the size of the token without literals, .Lfar_part also has
 # to skip the literals. '_match' labels are for the long literals, everything but match_len is already updated there
 .Lnear_part:
-    addu outbuf, len
     move prev_off, match_off
+    sdr $t1, 7(outbuf)
+    addu outbuf, len
     addiu inbuf, 2
     sllv match_off, $t0, offset_shift
 .Lnear_match:
@@ -264,8 +265,9 @@ lz4b_unpack_fast:
      nop
 
 .Lrepeat_part:
-    addu outbuf, len
     addiu inbuf, 1
+    sdr $t1, 7(outbuf)
+    addu outbuf, len
 .Lrepeat_match:
     bne match_len, const_15, .Lmatch_short
      addiu match_len, 1 - 8
@@ -273,8 +275,9 @@ lz4b_unpack_fast:
      nop
 
 .Lfar_part:
-    addu outbuf, len
     addu inbuf, len
+    sdr $t1, 7(outbuf)
+    addu outbuf, len
     move prev_off, match_off
     sll $t0, 8
     or match_off, $t0, $t2
@@ -362,11 +365,11 @@ lz4b_unpack_fast:
     sllv match_off, $t0, offset_shift
     addiu inbuf, 1
 .Llarge_literals:                               # inbuf is 1 byte before the literals, varint is after the first ones
-    lb len, (1 + FIRST_LITERALS)(inbuf)
     addiu inbuf, 1 + FIRST_LITERALS + 1
+    lb len, -1(inbuf)
+    addiu outbuf, FIRST_LITERALS
     bltzal len, .Lread_large_amount
      andi len, 0x7f
-    addiu outbuf, FIRST_LITERALS
     beqz len, .Lcopy_lit_end
      move v0_st, inbuf
     addu inbuf, len
