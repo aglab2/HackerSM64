@@ -73,15 +73,17 @@ lz4b_unpack_fast:
 
     li match_off, 0
     li prev_off, 0
-    b .Lloop_dma
+    b .Lloop_dma_wait                           # nothing is loaded yet, token must not be read before that
      nop
 
 # Instructions are ordered to not use the loaded value right after the load
 # and to not access memory right after the store, both stall for a cycle.
+# 'ldr' right after 'ldl' to the same register also stalls, so there is always something between them.
 
 .Lmatch_short:                                  # match_len <= 8, output lines are already created
     subu v0_st, outbuf, match_off               # calculate start of match
     ldl $t0, 0(v0_st)
+    lb token, 0(inbuf)                          # next token, .Lloop expects it to be loaded
     ldr $t0, 7(v0_st)
     sltiu $t1, match_off, 8                     # 8-byte copy is always fine for offsets >= 8
     sdl $t0, 0(outbuf)                          # bytes before outbuf are intact, so overlap can be fixed later
@@ -97,12 +99,11 @@ lz4b_unpack_fast:
     subu $t2, outbuf, next_line
 .Lloop_checked:
     bgezal $t2, .Lcreate_lines_dma              # enough for up to 7 literals and first 8 bytes of the match
-     lb token, 0(inbuf)
-    lbu $t0, 1(inbuf)                           # first byte of the offset
+     andi len, token, 7                         # only used if there are literals
     andi $t1, token, 0xE0                       # handlers are 32 bytes apart, so this is already an offset
     addu $t1, jump_base
     jr $t1
-     andi len, token, 7                         # only used if there are literals
+     lbu $t0, 1(inbuf)                          # first byte of the offset
 
 .Lno_literals_repeat:                           # 1111MMMM, token is M - 16
     move $t0, match_off
@@ -128,6 +129,7 @@ lz4b_unpack_fast:
     subu v0_st, outbuf, match_off
 .Lmatch_long_copy:
     ldl $t0, 0(v0_st)
+    lb token, 0(inbuf)                          # same as in .Lmatch_short
     ldr $t0, 7(v0_st)
     sltiu $t1, match_off, 8
     sdl $t0, 0(outbuf)
@@ -140,18 +142,18 @@ lz4b_unpack_fast:
     subu $t2, outbuf, next_line
     bgezal $t2, .Lcreate_lines
      ldl $t0, 8(v0_st)
+    addiu match_len, -8
     ldr $t0, 15(v0_st)
-    addiu match_len, -8
-    sdl $t0, 0(outbuf)
-    addiu v0_st, 16
-    sdr $t0, 7(outbuf)
-    blez match_len, .Lmatch_long_end            # check we went past match_len
-     addiu outbuf, 8
-    ldl $t0, 0(v0_st)
-    ldr $t0, 7(v0_st)
-    addiu match_len, -8
-    sdl $t0, 0(outbuf)
     addiu outbuf, 8
+    sdl $t0, -8(outbuf)
+    blez match_len, .Lmatch_long_end            # check we went past match_len
+     sdr $t0, -1(outbuf)
+    addiu v0_st, 16
+    ldl $t0, 0(v0_st)
+    addiu match_len, -8
+    ldr $t0, 7(v0_st)
+    addiu outbuf, 8
+    sdl $t0, -8(outbuf)
     bgtz match_len, .Lmatch_long_loop
      sdr $t0, -1(outbuf)
 .Lmatch_long_end:
@@ -160,10 +162,11 @@ lz4b_unpack_fast:
     subu $t0, inbuf, dma_ptr
     bltz $t0, .Lloop_checked
      subu $t2, outbuf, next_line
+.Lloop_dma_wait:
     bal .Ldma_wait                              # this also updates $t2
      nop
     b .Lloop_checked
-     nop
+     lb token, 0(inbuf)
 
 # Handlers for the highest 3 bits of the token. Each one but the last has to fit in 8 instructions, .org fails to
 # assemble if it does not. Tokens with literals have 2 of them, because the third bit is a part of MMM.
@@ -173,44 +176,44 @@ lz4b_unpack_fast:
     .balign 32
 .Ltoken_handlers:
     ldl $t1, 2(inbuf)                           # 000MMLLL
+    sra match_len, token, 3
     ldr $t1, 9(inbuf)
     addu inbuf, len
-    sra match_len, token, 3
     bnez len, .Lnear_part
      sdl $t1, 0(outbuf)
     b .Llarge_near
      sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x20
     ldl $t1, 2(inbuf)                           # 001MMLLL
+    sra match_len, token, 3
     ldr $t1, 9(inbuf)
     addu inbuf, len
-    sra match_len, token, 3
     bnez len, .Lnear_part
      sdl $t1, 0(outbuf)
     b .Llarge_near
      sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x40
     ldl $t1, 1(inbuf)                           # 010MMLLL
+    sra match_len, token, 3
     ldr $t1, 8(inbuf)
     addu inbuf, len
-    sra match_len, token, 3
     bnez len, .Lrepeat_part
      sdl $t1, 0(outbuf)
     b .Llarge_literals
      sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x60
     ldl $t1, 1(inbuf)                           # 011MMLLL
+    sra match_len, token, 3
     ldr $t1, 8(inbuf)
     addu inbuf, len
-    sra match_len, token, 3
     bnez len, .Lrepeat_part
      sdl $t1, 0(outbuf)
     b .Llarge_literals
      sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0x80
     ldl $t1, 3(inbuf)                           # 100MMLLL
-    ldr $t1, 10(inbuf)
     lbu $t2, 2(inbuf)                           # low byte of the offset
+    ldr $t1, 10(inbuf)
     sra match_len, token, 3
     bnez len, .Lfar_part
      sdl $t1, 0(outbuf)
@@ -218,8 +221,8 @@ lz4b_unpack_fast:
      sdr $t1, 7(outbuf)
     .org .Ltoken_handlers + 0xA0
     ldl $t1, 3(inbuf)                           # 101MMLLL
-    ldr $t1, 10(inbuf)
     lbu $t2, 2(inbuf)                           # low byte of the offset
+    ldr $t1, 10(inbuf)
     sra match_len, token, 3
     bnez len, .Lfar_part
      sdl $t1, 0(outbuf)
@@ -371,14 +374,15 @@ lz4b_unpack_fast:
     bltzal len, .Lread_large_amount
      andi len, 0x7f
     beqz len, .Lcopy_lit_end
-     move v0_st, inbuf
+     addiu v0_st, inbuf, -16                    # loop starts with adding it back
     addu inbuf, len
 .Lcopy_lit:                                     # DMA and lines are checked once per 2 copies, first one is already safe
+    addiu v0_st, 16
     ldl $t0, 0(v0_st)
-    ldr $t0, 7(v0_st)
     addiu len, -8
-    sdl $t0, 0(outbuf)
+    ldr $t0, 7(v0_st)
     addiu outbuf, 8
+    sdl $t0, -8(outbuf)
     blez len, .Lcopy_lit_end
      sdr $t0, -1(outbuf)
     subu $t0, v0_st, dma_ptr                    # v0_st is 8 bytes behind, see DMA_MARGIN
@@ -386,13 +390,12 @@ lz4b_unpack_fast:
      subu $t2, outbuf, next_line
     bgezal $t2, .Lcreate_lines
      ldl $t0, 8(v0_st)
-    ldr $t0, 15(v0_st)
     addiu len, -8
-    sdl $t0, 0(outbuf)
-    addiu v0_st, 16
-    sdr $t0, 7(outbuf)
+    ldr $t0, 15(v0_st)
+    addiu outbuf, 8
+    sdl $t0, -8(outbuf)
     bgtz len, .Lcopy_lit
-     addiu outbuf, 8
+     sdr $t0, -1(outbuf)
 .Lcopy_lit_end:
     addu outbuf, len
     subu $t0, inbuf, dma_ptr
